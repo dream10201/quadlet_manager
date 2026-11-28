@@ -1,3 +1,4 @@
-/quadlet-manager
+/target/
+/Cargo.lock
 /dist/
 *.container

@@ -1,17 +1,21 @@
-FROM golang:1.25-alpine AS build
+FROM --platform=$BUILDPLATFORM rust:slim AS build
+ARG TARGETARCH
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 WORKDIR /src
-COPY go.mod ./
-COPY main.go ./
+COPY Cargo.toml ./
+COPY src ./src
 COPY static ./static
-ARG TARGETOS TARGETARCH
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags="-s -w" -o /quadlet-manager .
+RUN case "$TARGETARCH" in \
+        amd64) target=x86_64-unknown-linux-musl ;; \
+        arm64) target=aarch64-unknown-linux-musl ;; \
+        *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && rustup target add "$target" \
+    && cargo build --release --target "$target" \
+    && cp "target/$target/release/quadlet-manager" /quadlet-manager
 
-# systemctl/journalctl 需要通过 D-Bus 与宿主机 systemd 通信，
-# 所以最终镜像用 debian 并安装 systemd 提供这两个客户端工具。
-FROM debian:stable-slim
-RUN apt-get update && apt-get install -y --no-install-recommends systemd \
-    && rm -rf /var/lib/apt/lists/*
+FROM scratch
 COPY --from=build /quadlet-manager /usr/local/bin/quadlet-manager
 ENV QM_QUADLET_DIR=/etc/containers/systemd \
     QM_LISTEN=0.0.0.0:8600

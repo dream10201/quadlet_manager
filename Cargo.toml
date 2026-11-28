@@ -1,0 +1,23 @@
+[package]
+name = "quadlet-manager"
+version = "0.1.0"
+edition = "2024"
+description = "Web UI for analysing and editing podman Quadlet .container dependencies"
+publish = false
+
+[dependencies]
+axum = { version = "*", default-features = false, features = ["http1", "json", "tokio"] }
+serde = { version = "*", features = ["derive"] }
+tokio = { version = "*", features = ["rt", "net", "signal", "macros"] }
+
+[dev-dependencies]
+serde_json = "*"
+tower = { version = "*", features = ["util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
