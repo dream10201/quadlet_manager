@@ -16,7 +16,7 @@ use crate::quadlet::{Directive, Unit, version};
 use crate::store::{MAX_SIZE, Store, UnitName};
 use crate::unitfile::{self, EditError, UnitFile};
 
-const ASSETS: [(&str, &str, &str); 9] = [
+const ASSETS: [(&str, &str, &str); 12] = [
     (
         "index.html",
         "text/html; charset=utf-8",
@@ -51,6 +51,21 @@ const ASSETS: [(&str, &str, &str); 9] = [
         "analysis.js",
         "text/javascript; charset=utf-8",
         include_str!("../static/analysis.js"),
+    ),
+    (
+        "systemd.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/systemd.js"),
+    ),
+    (
+        "catalog.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/catalog.js"),
+    ),
+    (
+        "library.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/library.js"),
     ),
     (
         "layout.js",

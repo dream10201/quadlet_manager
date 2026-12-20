@@ -30,7 +30,7 @@ test("completion follows sections and preserves the value and indentation", () =
   assert.equal(apply("[Cont|"), "[Container]");
   assert.equal(apply("[Container]\n   pub| = 8080:80"), "[Container]\n   PublishPort = 8080:80");
   assert.equal(apply("[Service]\nRestart=on-f|"), "[Service]\nRestart=on-failure");
-  assert.equal(at("[Service]\nIma|"), null);
+  assert.deepEqual(at("[Service]\nIma|").places[0], { section: "Container", key: "Image" });
   assert.equal(at("[Container]\n# Im|"), null);
   assert.equal(at("[Unit]\n|After=db.service", true), null);
   assert.equal(at("[Unit]\nAfter=|db.service", true), null);

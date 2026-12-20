@@ -1,3 +1,4 @@
+import { systemd } from "./systemd.js";
 import { fields } from "./reference.js";
 import { analyzeDraft, directoryIndex, PULLS } from "./analysis.js";
 
@@ -12,8 +13,19 @@ export const TYPES = {
   Artifact: "Artifact=",
 };
 
-const LINKS = [...PULLS, "After", "Before", "PartOf", "Conflicts", "Requisite", "Upholds"];
+const LINKS = [...PULLS, "After", "Before", "PartOf", "Conflicts", "Requisite", "Upholds",
+  "OnFailure", "OnSuccess", "PropagatesReloadTo", "ReloadPropagatedFrom", "PropagatesStopTo", "StopPropagatedFrom", "JoinsNamespaceOf"];
 const VALUES = {
+  RuntimeDirectoryPreserve: "no restart yes",
+  RestartMode: "normal direct debug",
+  NotifyAccess: "none main exec all",
+  ExitType: "main cgroup",
+  ProtectHome: "true read-only tmpfs false",
+  DevicePolicy: "auto closed strict",
+  CollectMode: "inactive inactive-or-failed",
+  CPUSetPartition: "member root isolated",
+  StandardOutput: "journal inherit null tty",
+  StandardError: "inherit journal null tty",
   Restart: "no on-failure always on-abnormal on-abort on-success on-watchdog",
   AutoUpdate: "registry local",
   WantedBy: "multi-user.target default.target",
@@ -24,6 +36,17 @@ const VALUES = {
   SetMountsDependency: "Requires Wants None",
   IPAMDriver: "host-local dhcp none",
   ExitPolicy: "stop continue",
+  HealthOnFailure: "none kill stop restart",
+  Notify: "true false healthy",
+  ImageVolume: "anonymous tmpfs ignore",
+  CgroupsMode: "split enabled disabled no-conmon",
+  StopSignal: "SIGTERM SIGINT SIGQUIT",
+  HealthLogDestination: "local events_logger",
+  Type: "notify oneshot simple exec forking",
+  UserNS: "keep-id auto host nomap",
+  ProtectSystem: "true false full strict",
+  OOMPolicy: "continue stop kill",
+  KillMode: "control-group mixed process none",
   LogDriver: "journald k8s-file none passthrough",
   SetWorkingDirectory: "unit file",
   ExitCodePropagation: "all any none",
@@ -31,7 +54,9 @@ const VALUES = {
 const BOOL = new Set("ReadOnly StartWithPod NoNewPrivileges SecurityLabelDisable TLSVerify Internal DisableDNS IPv6 Copy KubeDownForce DefaultDependencies EnvironmentHost NetworkDeleteOnStop AllTags Quiet RunInit ForceRM ReadOnlyTmpfs HttpProxy".split(" "));
 const SINGLE = new Set("Image Rootfs ContainerName Pod PodName VolumeName NetworkName ServiceName Artifact Restart RestartSec Description".split(" "));
 const words = (text) => text.trim().split(/\s+/).filter(Boolean);
-const groupOf = (file) => Object.keys(TYPES).find((name) => file.endsWith("." + name.toLowerCase()));
+export const groupOf = (file) => Object.keys(TYPES).find((name) => file.endsWith("." + name.toLowerCase()));
+
+export const sectionsFor = (file) => ["Unit", groupOf(file), "Quadlet", "Service", "Install"];
 
 export function template(file) {
   const group = groupOf(file);
@@ -51,8 +76,8 @@ export function inspect(text, file, index = directoryIndex([])) {
   const sections = new Map();
   let section = "";
   let continued = "";
-  const report = (line, message, error = false) => {
-    if (issues.length < 50) issues.push({ line, message, error });
+  const report = (line, message, error = false, misplaced) => {
+    if (issues.length < 50) issues.push({ line, message, error, misplaced });
   };
   for (const [i, line] of lines.entries()) {
     let trimmed = line.trim();
@@ -114,7 +139,7 @@ export function inspect(text, file, index = directoryIndex([])) {
   return { lines, issues, entries, ...result };
 }
 
-function values(section, key, units, file) {
+export function values(section, key, units, file) {
   if (section === "Unit" && LINKS.includes(key)) {
     return [...units.filter((u) => u.file !== file).map((u) => u.service),
       "network-online.target", "local-fs.target", "remote-fs.target"];
@@ -122,10 +147,15 @@ function values(section, key, units, file) {
   const refs = (suffix) => units.filter((u) => u.file !== file && u.file.endsWith(suffix)).map((u) => u.file);
   if (key === "Pod") return refs(".pod");
   if (key === "Volume" && section !== "Build") return refs(".volume").map((v) => v + ":");
-  if (key === "Network") return [...refs(".network"), ...new Set(units.flatMap((u) => u.networks)), ...words(VALUES.Network)];
+  if (key === "Network") return [...new Set([...refs(".network"), ...units.flatMap((u) => u.networks), ...words(VALUES.Network)])];
   if (key === "Image" && section === "Container") return [...refs(".image"), ...refs(".build")];
-  if (key === "Driver") return section === "Network" ? ["bridge", "macvlan", "ipvlan"] : ["local"];
+  if (section === "Volume" && key === "Type") return ["none", "tmpfs", "nfs", "nfs4"];
+  if (key === "Driver") return section === "Network" ? ["bridge", "macvlan", "ipvlan"] : ["local", "image"];
+  if (section === "Service" && /^(State|Cache|Runtime|Logs|Configuration)DirectoryMode$/.test(key)) return ["0750", "0700", "0755"];
+  if (section === "Service" && /^(State|Cache|Runtime|Logs|Configuration)Directory$/.test(key)) return [file?.slice(0, file.lastIndexOf(".")), "%N"].filter(Boolean);
   if (BOOL.has(key)) return ["true", "false"];
+  const option = systemd.get(key);
+  if (option?.section === section && ["yes", "no"].includes(option.example)) return ["yes", "no"];
   if (key === "SetWorkingDirectory" && section === "Kube") return ["yaml", "unit"];
   return Object.hasOwn(VALUES, key) ? words(VALUES[key]) : [];
 }
@@ -139,7 +169,7 @@ export function complete(text, cursor, file, units, explicit = false) {
   if ((!head && !explicit) || /^\s*[;#]/.test(line)) return null;
   if (!head && line.trim()) return null;
   const section = text.slice(0, start).match(/^[ \t]*\[([^\]\n]+)\][ \t]*$/gm)?.at(-1)?.trim().slice(1, -1);
-  const headers = ["Unit", groupOf(file), "Service", "Install", "Quadlet"].map((s) => "[" + s + "]");
+  const headers = sectionsFor(file).map((s) => "[" + s + "]");
   let from = cursor - head.length;
   let to = start + line.trimEnd().length;
   let candidates;
@@ -167,5 +197,14 @@ export function complete(text, cursor, file, units, explicit = false) {
   const options = [...new Set(candidates)].filter((s) =>
     s.toLowerCase().startsWith(prefix) && s !== token,
   ).slice(0, 10);
-  return options.length ? { from, to: Math.max(to, cursor), options } : null;
+  if (options.length) return { from, to: Math.max(to, cursor), options };
+  if (section && !fields.get(section)?.includes(token) && /^[a-z]{3,}$/i.test(prefix) && (eq < 0 || cursor <= start + eq)) {
+    const places = sectionsFor(file).filter((s) => s !== section).flatMap((section) =>
+      fields.get(section).filter((key) => key.toLowerCase().startsWith(prefix)).map((key) => ({ section, key })),
+    ).slice(0, 10);
+    if (places.length) return {
+      from, to, places, options: places.map((p) => p.key + (eq < 0 ? "=" : "")),
+    };
+  }
+  return null;
 }

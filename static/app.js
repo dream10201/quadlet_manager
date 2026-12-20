@@ -2,6 +2,7 @@ import { dirty, draft, initEditor, saving } from "./editor.js";
 import { TYPES } from "./quadlet.js";
 import { conflicts, directoryIndex, PULLS } from "./analysis.js";
 import { NODE, arrange, strength } from "./layout.js";
+import { initLibrary } from "./library.js";
 import { meaning } from "./reference.js";
 
 const DIRECTIVES = ["Requires", "Wants", "After", "Before", "BindsTo", "PartOf"];
@@ -89,6 +90,8 @@ const editor = initEditor({
   readDirectory,
   toast,
 });
+
+initLibrary(h, editor, () => state.graph?.units ?? []);
 
 let generation = 0;
 async function readDirectory() {
@@ -651,7 +654,7 @@ $("new-form").onsubmit = (event) => {
 };
 addEventListener("hashchange", () => select(hashFile()));
 addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !$("create").open && !event.target.closest?.("input, textarea, select")) select(null);
+  if (event.key === "Escape" && !document.querySelector("dialog[open]") && !event.target.closest?.("input, textarea, select")) select(null);
 });
 addEventListener("beforeunload", (event) => {
   if (dirty() || saving()) event.preventDefault();

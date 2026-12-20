@@ -1,4 +1,4 @@
-import { fields, meaning, sections } from "./reference.js";
+import { fields, meaning, sections, placements, directoryHelp } from "./reference.js";
 
 export const PULLS = ["Requires", "Wants", "BindsTo"];
 const nameKeys = { container: "ContainerName", pod: "PodName", network: "NetworkName", volume: "VolumeName" };
@@ -183,7 +183,17 @@ export function explain(entry) {
   const { section, key, value } = entry;
   if (!key) return Object.hasOwn(sections, section) ? sections[section] : "本地说明未收录这个段。";
   const description = meaning(section, key);
+  if (!description && entry.places?.length) {
+    return entry.places.map((p) => "[" + p.section + "] " + p.key + " · " +
+      (directoryHelp(p.key, value, entry.group) || meaning(p.section, p.key))).join("\n");
+  }
   if (!description) return "此段的本地字段表未收录该项，请核对拼写和目标版本。";
+  const directory = directoryHelp(key, value, entry.group);
+  if (directory) return directory;
+  if (entry.places?.length > 1) {
+    const others = entry.places.filter((p) => p.section !== section);
+    return description + "\n" + others.map((p) => "[" + p.section + "] " + p.key + " · " + meaning(p.section, p.key)).join("\n");
+  }
   if (key === "PublishPort") {
     const p = portMapping(value);
     if (p) return "将宿主机" + (p.ip ? " " + p.ip + " 的" : "默认绑定地址的") +
@@ -228,6 +238,8 @@ function summarize(group, unit, values, last) {
   if (mountCount) text.push("配置 " + mountCount + " 处挂载");
   if (last("HealthCmd")) text.push("配置了健康检查命令");
   if (last("AutoUpdate")) text.push("自动更新策略为 " + last("AutoUpdate"));
+  const stateDirs = values("StateDirectory", "Service").flatMap(split);
+  if (stateDirs.length) text.push("声明宿主机状态目录 " + list(stateDirs));
   const policy = last("Restart", "Service");
   if (Object.hasOwn(restart, policy)) text.push(restart[policy]);
   for (const [key, verb] of [["Requires", "要求拉起 "], ["BindsTo", "绑定到 "], ["Wants", "尝试拉起 "], ["After", "启动顺序排在以下单元之后 "], ["Before", "先于以下单元启动 "]]) {
@@ -248,13 +260,26 @@ export function analyzeDraft(file, group, entries, sectionsAt, index, report) {
     const id = section + "." + key;
     if (!value && section !== "Unit") active.delete(id);
     else if (value) add(active, id, entry);
-    const names = fields.get(section);
-    if (names && !names.includes(key)) {
-      const correct = names.find((k) => k.toLowerCase() === key.toLowerCase());
-      const expected = [group, "Unit", "Service", "Install", "Quadlet"].find((s) => fields.get(s).includes(key));
-      if (correct) report(line, "请检查大小写，可能是 " + correct + "=");
-      else if (expected) report(line, key + " 通常应写在 [" + expected + "] 段");
-      else if (!["Service", "Unit", "Install"].includes(section)) report(line, "[" + section + "] 字段表未收录 " + key + "，请核对拼写和版本");
+    entry.group = group;
+    entry.places = placements(group, key);
+    const here = entry.places.find((place) => place.section === section);
+    if (!here && entry.places.length) {
+      const where = entry.places.map((place) => "[" + place.section + "]").join(" 或 ");
+      report(line, key + " 应写在 " + where, false, entry);
+    } else if (here && here.key !== key) {
+      report(line, "请检查大小写，[" + section + "] 中应写 " + here.key + "=", false, entry);
+    } else if (!here && fields.has(section)) {
+      const outside = [...fields].filter(([, keys]) => keys.includes(key)).map(([name]) => "[" + name + "]");
+      if (outside.length) report(line, key + " 属于 " + outside.join(" 或 ") + "，不适用于此文件类型");
+      else report(line, "[" + section + "] 字段表未收录 " + key + "，请核对拼写和版本");
+    }
+    if (section === "Service" && /^(State|Cache|Runtime|Logs|Configuration)Directory$/.test(key) &&
+        split(value).some((path) => path.startsWith("/") || path.split(/[/:]/).includes(".."))) {
+      report(line, key + " 请填写相对目录名，例如 myapp，不能以 / 开头或包含 .. 路径段");
+    }
+    if (section === "Install" && key === "Also") report(line, "Quadlet 的安装步骤不处理 Also");
+    if (section === "Service" && ["User", "Group", "DynamicUser"].includes(key) && value) {
+      report(line, "Quadlet 不支持通过 [Service] " + key + " 切换为无根运行，请区分宿主机服务与容器内用户");
     }
   }
   const rows = (key, section = group) => active.get(section + "." + key) ?? [];

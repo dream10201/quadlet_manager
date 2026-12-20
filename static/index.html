@@ -15,6 +15,7 @@
   <code id="dir" class="dir"></code>
   <span id="stats" class="stats"></span>
   <input id="search" type="search" placeholder="搜索文件、镜像或网络" aria-label="筛选单元" autocomplete="off">
+  <button id="browse" type="button" title="Ctrl / ⌘ + K">配置库</button>
   <button id="new" class="primary" type="button" disabled>＋ 新建</button>
 </header>
 <main>
@@ -32,6 +33,7 @@
     </header>
     <div class="file-bar">
       <span id="status" class="file-status" role="status"></span>
+      <button id="library-open" type="button" title="Ctrl / ⌘ + K" disabled>配置库</button>
       <button id="complete" type="button" title="Ctrl + Space">补全</button>
       <button id="revert" type="button">撤销修改</button>
       <button id="save" type="button" class="primary" title="Ctrl / ⌘ + S">保存</button>
@@ -53,6 +55,7 @@
       <p id="summary"></p>
       <div id="diagnostics"></div>
       <section id="current-option">
+        <button id="show-example" class="link" type="button">查看写法</button>
         <strong id="current-name"></strong>
         <p id="current-help"></p>
       </section>
@@ -63,6 +66,55 @@
     </aside>
   </section>
 </main>
+<dialog id="library" aria-labelledby="library-title">
+  <header class="library-head">
+    <h2 id="library-title">配置库</h2>
+    <code id="library-file"></code>
+    <button class="close" type="button" id="library-close" aria-label="关闭配置库">×</button>
+  </header>
+  <div class="library-filters">
+    <input type="search" id="library-search" aria-label="搜索配置" placeholder="搜索用途、配置名或写法，如端口映射、开机自启" autocomplete="off" autofocus>
+    <select id="library-category" aria-label="配置用途"></select>
+    <select id="library-scope" aria-label="适用段"></select>
+  </div>
+  <div class="library-body">
+    <section class="library-list">
+      <div class="library-count">
+        <span id="result-count" role="status"></span>
+        <label id="unused-label"><input type="checkbox" id="unused"> 仅看未配置</label>
+      </div>
+      <div id="library-results" aria-label="匹配的配置项"></div>
+    </section>
+    <section id="library-detail" aria-label="配置示例">
+      <button id="library-back" class="link" type="button">‹ 返回列表</button>
+      <div class="detail-head">
+        <span id="library-section"></span>
+        <span id="library-role"></span>
+        <span id="library-kind"></span>
+        <a id="library-doc" target="_blank" rel="noreferrer">官方文档 ↗</a>
+      </div>
+      <h3 id="library-key"></h3>
+      <p id="library-description"></p>
+      <div id="library-places"></div>
+      <div id="library-used"></div>
+      <div class="detail-label">
+        <strong>写法示例</strong>
+        <button id="library-reset" type="button" class="link">填入示例</button>
+      </div>
+      <code id="library-example"></code>
+      <div id="library-fields"></div>
+      <div class="detail-label">
+        <strong>配置预览</strong>
+        <button id="library-copy" type="button" class="link">复制</button>
+      </div>
+      <pre id="library-preview"></pre>
+      <p id="library-directory" class="hint"></p>
+      <div id="library-note" class="hint" role="status"></div>
+      <button id="library-insert" type="button" class="primary"></button>
+    </section>
+    <p id="library-empty" hidden>没有匹配项，可换个关键词或放宽筛选条件。</p>
+  </div>
+</dialog>
 <dialog id="create" aria-labelledby="create-title">
   <form id="new-form">
     <h2 id="create-title">新建 Quadlet 文件</h2>

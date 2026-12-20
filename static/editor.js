@@ -1,6 +1,7 @@
 import { complete, inspect, template } from "./quadlet.js";
+import { moveSetting } from "./catalog.js";
 import { explain } from "./analysis.js";
-import { manual } from "./reference.js";
+import { manual, meaning } from "./reference.js";
 
 const $ = (id) => document.getElementById(id);
 const area = $("editor");
@@ -69,6 +70,11 @@ function jump(line) {
   area.scrollTop = (line - 3) * lineHeight;
   area.scrollLeft = 0;
   dismiss();
+  position();
+}
+
+function referenceFor(entry) {
+  return entry?.key && !meaning(entry.section, entry.key) ? entry.places?.[0] : entry;
 }
 
 function position() {
@@ -88,11 +94,13 @@ function position() {
   if (selectedEntry !== entry) {
     selectedEntry = entry;
     $("current-option").hidden = !entry;
+    const ref = referenceFor(entry);
     if (entry) {
-      $("current-name").textContent = "[" + entry.section + "] " + (entry.key ?? "");
+      $("current-name").textContent = ref && ref !== entry ? "建议位置" : "[" + entry.section + "] " + (entry.key ?? "");
       $("current-help").textContent = explain(entry);
+      $("show-example").hidden = !ref?.key;
     }
-    $("manual").href = manual(entry?.section ?? "Container");
+    $("manual").href = manual(ref?.section ?? "Container", ref?.key);
   }
   return { row, column };
 }
@@ -102,7 +110,7 @@ function status() {
   area.disabled = !file || loading;
   area.readOnly = busy;
   $("save").disabled = busy || loading || !changed || issues.some((item) => item.error);
-  $("complete").disabled = busy || loading || !file;
+  $("library-open").disabled = $("complete").disabled = busy || loading || !file;
   $("revert").disabled = busy || loading || !changed;
   $("revert").textContent = draft() ? "重置模板" : "撤销修改";
   $("status").textContent = error || (busy ? "保存中…" : loading ? "加载中…" :
@@ -162,21 +170,49 @@ export function initEditor({ request, units, index, readDirectory, toast }) {
     selectedEntry = null;
     $("checks").textContent = !file ? "" : issues.length ? issues.length + " 项提示" : "未发现静态问题";
     $("checks").className = issues.length ? "warn" : "ok";
-    $("diagnostics").replaceChildren(...issues.map(({ line, message, error }) => {
+    $("diagnostics").replaceChildren(...issues.map(({ line, message, error, misplaced }) => {
       const button = document.createElement("button");
       button.className = error ? "error" : "warn";
       button.textContent = "第 " + (line + 1) + " 行  " + message;
       button.onclick = () => jump(line);
-      return button;
+      if (!misplaced) return button;
+      const row = document.createElement("div");
+      row.className = "placement";
+      row.append(button);
+      for (const place of misplaced.places) {
+        const fix = document.createElement("button");
+        fix.type = "button";
+        fix.textContent = place.section === misplaced.section ? "改为 " + place.key : "移至 [" + place.section + "]";
+        fix.onclick = () => relocate(area.value, misplaced, place);
+        row.append(fix);
+      }
+      return row;
     }));
     status();
     paint(true);
     position();
   }
 
+  function relocate(text, entry, place) {
+    if (busy || loading || !entry) return;
+    const result = moveSetting(text, file, entry, place);
+    if (result.error) return toast(result.error, "error");
+    area.value = result.text;
+    error = "";
+    update();
+    jump(result.line);
+    area.setSelectionRange(area.selectionEnd, area.selectionEnd);
+  }
+
   function accept(index) {
-    const { options, from, to } = suggestion;
+    const { options, from, to, places } = suggestion;
     dismiss();
+    if (places) {
+      const text = area.value.slice(0, from) + options[index] + area.value.slice(to);
+      const row = area.value.slice(0, from).split("\n").length - 1;
+      const entry = inspect(text, file).entries.find((e) => e.line === row && e.key === places[index].key);
+      return relocate(text, entry, places[index]);
+    }
     area.focus();
     area.setRangeText(options[index], from, to, "end");
     update();
@@ -195,6 +231,7 @@ export function initEditor({ request, units, index, readDirectory, toast }) {
       const button = document.createElement("button");
       button.setAttribute("role", "option");
       button.textContent = option;
+      if (match.places) button.append(span("移至 [" + match.places[i].section + "]", "destination"));
       button.onmousedown = (event) => event.preventDefault();
       button.onclick = () => accept(i);
       return button;
@@ -332,5 +369,35 @@ export function initEditor({ request, units, index, readDirectory, toast }) {
     else if (dirty()) update();
     else status();
   }
-  return { load, reconcile, current: () => file };
+
+  function libraryTarget() {
+    if ($("workspace").hidden || !file || loading || busy) return null;
+    const text = area.value;
+    const name = file;
+    function apply(change) {
+      if (file !== name || busy || loading || text !== area.value) {
+        return toast("当前草稿已改变，请重新选择配置", "error");
+      }
+      if (change.locate != null) return jump(change.locate);
+      const { at, insert, select, line } = change;
+      area.focus();
+      area.setRangeText(insert, at, at, "end");
+      const length = insert.trimEnd().length - (select - at);
+      area.setSelectionRange(select, select + length);
+      area.scrollTop = (line - 3) * lineHeight;
+      area.scrollLeft = 0;
+      error = "";
+      update();
+    }
+    return { text, file, entries, apply };
+  }
+
+  return {
+    load, reconcile, libraryTarget,
+    current: () => file,
+    currentKey() {
+      const ref = referenceFor(selectedEntry);
+      return ref && ref.section + "." + ref.key;
+    },
+  };
 }

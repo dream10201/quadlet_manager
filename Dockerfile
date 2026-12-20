@@ -3,7 +3,7 @@ ARG TARGETARCH
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 WORKDIR /src
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY static ./static
 RUN case "$TARGETARCH" in \
@@ -12,7 +12,7 @@ RUN case "$TARGETARCH" in \
         *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac \
     && rustup target add "$target" \
-    && cargo build --release --target "$target" \
+    && cargo build --locked --release --target "$target" \
     && cp "target/$target/release/quadlet-manager" /quadlet-manager
 
 FROM scratch

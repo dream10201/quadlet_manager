@@ -1,8 +1,7 @@
+import { systemd } from "./systemd.js";
+
 export const fields = new Map(Object.entries({
-  Unit: "Description After Wants Requires Before BindsTo PartOf Conflicts Documentation RequiresMountsFor ConditionPathExists StartLimitIntervalSec StartLimitBurst Upholds Requisite WantsMountsFor DefaultDependencies",
   Container: "Image ContainerName Network PublishPort Volume Environment EnvironmentFile AutoUpdate Exec Pod User Group WorkingDir HostName AddHost AddDevice DNS Secret HealthCmd HealthInterval HealthRetries HealthTimeout HealthStartPeriod HealthOnFailure StartWithPod Notify Pull Entrypoint Label LogDriver LogOpt Mount NetworkAlias NoNewPrivileges ReadOnly Rootfs ShmSize Tmpfs Timezone UserNS AddCapability DropCapability SecurityLabelDisable StopTimeout Annotation AppArmor CgroupsMode ContainersConfModule DNSOption DNSSearch EnvironmentHost ExposeHostPort GIDMap GlobalArgs GroupAdd HealthLogDestination HealthMaxLogCount HealthMaxLogSize HealthStartupCmd HealthStartupInterval HealthStartupRetries HealthStartupSuccess HealthStartupTimeout HttpProxy ImageVolume IP IP6 Mask Memory PidsLimit PodmanArgs ReadOnlyTmpfs ReloadCmd ReloadSignal Retry RetryDelay RunInit SeccompProfile SecurityLabelFileType SecurityLabelLevel SecurityLabelNested SecurityLabelType ServiceName StopSignal SubGIDMap SubUIDMap Sysctl UIDMap Ulimit Umask Unmask",
-  Service: "Restart RestartSec TimeoutStartSec TimeoutStopSec MemoryMax MemoryHigh CPUQuota AllowedCPUs Environment EnvironmentFile ExecStartPre ExecStartPost ExecStopPost WorkingDirectory LimitNOFILE Type User Group ExecStart ExecStop ExecReload KillMode KillSignal RemainAfterExit SuccessExitStatus ProtectSystem NoNewPrivileges PrivateTmp StandardOutput StandardError SyslogIdentifier OOMPolicy",
-  Install: "WantedBy RequiredBy UpheldBy Alias DefaultInstance",
   Network: "NetworkName Driver Subnet Gateway IPRange IPv6 Internal DisableDNS DNS Label Options ContainersConfModule GlobalArgs InterfaceName IPAMDriver NetworkDeleteOnStop PodmanArgs ServiceName",
   Volume: "VolumeName Driver Device Type Options Copy User Group Image Label ContainersConfModule GID GlobalArgs PodmanArgs ServiceName UID",
   Pod: "PodName Network PublishPort Volume UserNS AddHost DNS HostName NetworkAlias ShmSize StopTimeout ContainersConfModule DNSOption DNSSearch ExitPolicy GIDMap GlobalArgs IP IP6 Label PodmanArgs ServiceName SubGIDMap SubUIDMap UIDMap",
@@ -12,6 +11,25 @@ export const fields = new Map(Object.entries({
   Artifact: "Artifact AuthFile CertDir Retry RetryDelay TLSVerify ContainersConfModule Creds DecryptionKey GlobalArgs PodmanArgs Quiet ServiceName",
   Quadlet: "DefaultDependencies SetMountsDependency",
 }).map(([section, keys]) => [section, keys.split(" ")]));
+
+for (const section of ["Unit", "Service", "Install"]) {
+  fields.set(section, []);
+}
+for (const [key, option] of systemd) fields.get(option.section).push(key);
+
+const index = new Map();
+for (const [section, keys] of fields) {
+  index.set(section, new Map(keys.map((key) => [key.toLowerCase(), key])));
+}
+
+export function placements(group, key) {
+  const result = [];
+  for (const section of [group, "Unit", "Service", "Install", "Quadlet"]) {
+    const name = index.get(section)?.get(key.toLowerCase());
+    if (name) result.push({ section, key: name });
+  }
+  return result;
+}
 
 export const sections = {
   Unit: "定义单元描述、启动条件、依赖和先后顺序。",
@@ -29,61 +47,8 @@ export const sections = {
 };
 
 const meanings = {
-  Description: "在单元列表中显示的简短描述。",
-  Wants: "启动时尝试拉起目标，目标失败通常不阻止本单元启动。",
-  Requires: "启动时要求拉起目标。配合 After 时，目标启动失败会阻止本单元启动。",
-  BindsTo: "比 Requires 更紧密，目标意外停止也会影响本单元。",
-  PartOf: "目标停止或重启时跟随操作，不主动拉起目标。",
-  After: "双方都启动时，本单元排在目标之后。不会主动拉起目标。",
-  Before: "双方都启动时，本单元排在目标之前。不会主动拉起目标。",
-  Requisite: "要求目标已经激活，否则本单元启动失败。",
-  Upholds: "本单元活动期间，持续尝试让目标保持活动。",
-  Conflicts: "声明互斥，启动任一方会要求停止另一方。",
-  Documentation: "指定单元的参考文档地址。",
-  RequiresMountsFor: "为访问指定路径所需的挂载建立强依赖和启动顺序。",
-  WantsMountsFor: "为访问指定路径所需的挂载建立弱依赖和启动顺序。",
-  ConditionPathExists: "用路径是否存在作为启动条件。",
-  StartLimitIntervalSec: "统计启动尝试次数的时间窗口。",
-  StartLimitBurst: "在启动限制窗口内允许的启动次数。",
-  DefaultDependencies: "决定是否加入 systemd 针对此类单元的默认依赖。",
   "Quadlet.DefaultDependencies": "决定 Quadlet 是否额外加入等待网络就绪的依赖，默认开启。",
   SetMountsDependency: "控制挂载源依赖强度，可选 Requires、Wants 或 None。",
-  WantedBy: "将本服务列为指定目标的弱依赖。",
-  RequiredBy: "将本服务列为指定目标的强依赖。",
-  UpheldBy: "由指定单元在活动期间维持本服务运行。",
-  Alias: "为生成的服务指定其他可引用的名称。",
-  DefaultInstance: "指定模板单元的默认实例名。",
-  Restart: "指定进程退出后哪些情况会触发重启。",
-  RestartSec: "触发自动重启后等待的时间。",
-  TimeoutStartSec: "服务启动超时，包括启动前的镜像准备时间。",
-  TimeoutStopSec: "systemd 等待服务停止的时间限制。",
-  MemoryMax: "限制整个服务控制组的内存用量。",
-  MemoryHigh: "超过此内存阈值后优先回收内存并限制分配速度。",
-  CPUQuota: "限制 CPU 时间配额，100% 相当于一个逻辑处理器。",
-  AllowedCPUs: "限定服务进程可使用的 CPU 编号集合。",
-  WorkingDirectory: "指定宿主机上服务进程的工作目录。",
-  LimitNOFILE: "限制每个进程可打开的文件描述符数量。",
-  Type: "指定 systemd 判断服务启动完成的方式。",
-  ExecStart: "定义服务的启动命令，Quadlet 通常会自动生成。",
-  ExecStop: "定义服务停止时执行的命令。",
-  ExecReload: "定义服务收到配置重读请求时的命令。",
-  ExecStartPre: "在主启动命令之前执行的宿主机命令。",
-  ExecStartPost: "在主启动命令成功后执行的宿主机命令。",
-  ExecStopPost: "在服务停止或启动失败后执行的清理命令。",
-  KillMode: "指定停止服务时哪些进程接收终止信号。",
-  KillSignal: "服务停止时 systemd 首先发送的信号。",
-  RemainAfterExit: "是否在进程退出后仍将服务视为活动状态。",
-  SuccessExitStatus: "额外视作正常退出的状态码或信号。",
-  ProtectSystem: "将指定范围的宿主机系统目录设为只读。",
-  PrivateTmp: "为服务提供独立的临时目录。",
-  StandardOutput: "指定服务的标准输出去向。",
-  StandardError: "指定服务的标准错误去向。",
-  SyslogIdentifier: "指定日志中的服务标识。",
-  OOMPolicy: "指定进程因内存耗尽被终止时的服务处置方式。",
-  "Service.User": "指定启动宿主机服务进程的用户，不改变容器内用户。",
-  "Service.Group": "指定宿主机服务进程所属的组。",
-  "Service.Environment": "为宿主机服务进程设置环境变量，不会直接写入容器环境。",
-  "Service.EnvironmentFile": "从文件读取宿主机服务进程的环境变量。",
   ServiceName: "覆盖生成的服务名，值中不带 .service 后缀。",
   GlobalArgs: "向 Podman 传递全局参数。",
   PodmanArgs: "向对应的 Podman 子命令追加参数，可能与已有字段重复。",
@@ -232,16 +197,28 @@ const meanings = {
 };
 
 export function meaning(section, key) {
-  if (!fields.get(section)?.includes(key)) return null;
+  if (!key || index.get(section)?.get(key.toLowerCase()) !== key) return null;
+  const option = systemd.get(key);
+  if (option?.section === section) return option.description;
   return meanings[section + "." + key] ?? meanings[key];
 }
 
-export function manual(section) {
+export function manual(section, key) {
   if (["Unit", "Install", "Service"].includes(section)) {
-    return "https://www.freedesktop.org/software/systemd/man/latest/systemd." +
-      (section === "Service" ? "service" : "unit") + ".html";
+    const option = systemd.get(key);
+    const page = option?.section === section ? option.page : section === "Service" ? "service" : "unit";
+    const anchor = option?.section === section ? "#" + encodeURI(option.anchor) : "";
+    return "https://www.freedesktop.org/software/systemd/man/latest/systemd." + page + ".html" + anchor;
   }
   const group = section.toLowerCase();
   const anchor = section === "Quadlet" ? "quadlet-section-quadlet" : group + "-units-" + group;
   return "https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html#" + anchor;
+}
+
+export function directoryHelp(key, value, group) {
+  if (key !== "StateDirectory" || !value) return "";
+  const name = value.split(/[\s:]/, 1)[0];
+  if (!/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/.test(name) || name.split("/").includes("..")) return "";
+  const mount = group === "Container" ? " 让容器通过 /data 访问时，可在 [Container] 添加 Volume=%S/" + name + ":/data。" : "";
+  return "系统服务通常创建 /var/lib/" + name + "，用户服务创建 $XDG_STATE_HOME/" + name + "。服务停止后目录保留。" + mount;
 }
