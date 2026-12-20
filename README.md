@@ -1,15 +1,16 @@
 # Quadlet Manager
 
-单二进制的 Web 服务（Rust，前端打包进二进制），用于分析和编辑 podman Quadlet `.container` 文件的依赖关系。只读写目录中的文件，不调用 `systemctl`。
+单二进制 Web 编辑器，只读写指定目录下的 Podman Quadlet 文件，不调用 Podman 或 systemctl。支持 `.container`、`.pod`、`.network`、`.volume`、`.image`、`.build`、`.kube` 和 `.artifact`。
 
-- 启动顺序图：按 `After=` / `Before=` 把单元分成启动批次，每批一列；`Requires` / `BindsTo`、`Wants`、`PartOf`、仅 `After` / `Before` 分色显示，两个单元之间没有先后顺序时画虚线。没有依赖关系的单元单独列出。
-- 诊断：`After` / `Before` 成环、拉起依赖却没有定先后顺序、无法分析的文件。
-- 自启分析：由 `[Install]` 段和 `Requires` / `Wants` / `BindsTo` 推导每个单元是开机自启、随依赖启动还是不自启。
-- 增删依赖：只改 `[Unit]` 段的对应行，保留注释、顺序和换行符；原子替换写入，保留文件权限和属主。
-- 原始文件编辑器：保存前校验包含 `[Container]` 段；文件在磁盘上已被改动时拒绝覆盖。
-- 按单元名、镜像、网络筛选；跟随系统浅色 / 深色主题。
+- 按类型新建文件，按文件名、服务名、容器名、镜像或网络筛选。
+- 文件编辑器提供语法高亮、行号、字段和值补全、本地单元引用、基础检查和错误定位。支持 Ctrl + Space 补全、Tab 采纳、Ctrl / ⌘ + S 保存。
+- 根据当前草稿生成中文摘要，显示光标所在配置项的作用。展开逐项说明可按行定位。字段表参考 [Podman Quadlet](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html)、[systemd.unit](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html) 和 [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)。
+- 检查端口映射、资源重名、重复挂载、未找到的本地引用、依赖互斥、启动顺序环和部分字段组合。提示不阻止保存，基础语法和必填字段错误除外。
+- 依赖图按 `[Unit]` 中的 `After` 和 `Before` 分批。引入方式由 `[Install]` 和拉起关系推导。分析不包含生成器的隐式依赖、其他目录和 drop-in 配置。
+- 依赖面板支持增删单项依赖，也可以在添加 `Requires`、`Wants`、`BindsTo` 时同时添加 `After`。新增顺序关系时检查本地依赖环。
+- 新建不覆盖已有文件。保存采用版本校验与原子替换，保留属主、权限和 LF 或 CRLF 换行格式。文件限 UTF-8，最大 1 MiB。符号链接仅允许指向同目录下同类型的普通文件。
 
-修改只写入文件，需在宿主机 `systemctl daemon-reload` 并重启相应单元后生效。
+静态分析只使用当前草稿和已读取的目录信息，不探测运行状态、实际端口占用或宿主机路径。撤销修改恢复本次打开或保存时的内容。
 
 ## 构建 / 运行
 
@@ -49,7 +50,12 @@ podman run -d --name quadlet-manager \
 
 ## API
 
-- `GET /api/graph`：全部单元及其依赖、启动批次、自启状态，顺序环，无法分析的文件
-- `GET /api/units/<f>.container/file`：读取原始文件，返回 `{"content", "version"}`
-- `PUT /api/units/<f>.container/file` `{"content", "version"}`：写回原始文件；`version` 与磁盘不一致时返回 409
-- `POST /api/units/<f>.container/deps` `{"op":"add|remove","directive":"Requires|Wants|BindsTo|PartOf|After|Before","target":"xxx.service"}`
+| 方法 | 路径 | 请求或响应 |
+|---|---|---|
+| GET | `/api/graph` | 单元、版本、依赖、批次、推算的引入方式、顺序环和诊断。支持 `If-None-Match` |
+| GET | `/api/units/{file}/file` | 返回 `{"content","version"}` |
+| POST | `/api/units/{file}/file` | 提交 `{"content"}`，创建成功返回 201，重名返回 409 |
+| PUT | `/api/units/{file}/file` | 提交 `{"content","version"}`，版本冲突返回 409 |
+| POST | `/api/units/{file}/deps` | 提交 `{"op":"add","directive":"Wants","target":"db.service","with_after":true,"version":"…"}`，成功返回 204 |
+
+`file` 包含扩展名。依赖操作支持 `add` 和 `remove`，指令支持 `Requires`、`Wants`、`BindsTo`、`PartOf`、`After` 和 `Before`。`with_after` 默认为 `false`。兼容未提供 `version` 的依赖请求，此时直接编辑磁盘上的最新内容。

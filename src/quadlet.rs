@@ -1,12 +1,29 @@
-//! Dependency model derived from Quadlet `.container` files.
-
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
 use crate::unitfile::UnitFile;
 
-pub const SUFFIX: &str = ".container";
+pub fn section(file: &str) -> Option<&'static str> {
+    Some(match file.rsplit_once('.')?.1 {
+        "container" => "Container",
+        "network" => "Network",
+        "volume" => "Volume",
+        "pod" => "Pod",
+        "kube" => "Kube",
+        "image" => "Image",
+        "build" => "Build",
+        "artifact" => "Artifact",
+        _ => return None,
+    })
+}
+
+pub fn version(content: impl Hash) -> String {
+    let mut hasher = DefaultHasher::new();
+    content.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Directive {
@@ -39,11 +56,11 @@ impl Directive {
         }
     }
 
-    const fn pulls(self) -> bool {
+    pub const fn pulls(self) -> bool {
         matches!(self, Self::Requires | Self::Wants | Self::BindsTo)
     }
 
-    const fn orders(self) -> bool {
+    pub const fn orders(self) -> bool {
         matches!(self, Self::After | Self::Before)
     }
 }
@@ -51,12 +68,21 @@ impl Directive {
 #[derive(Debug, Serialize)]
 pub struct Unit {
     pub file: String,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
     pub service: String,
     pub description: Option<String>,
     pub image: Option<String>,
     pub container_name: Option<String>,
     pub pod: Option<String>,
     pub networks: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_name: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
     /// Targets of `WantedBy=`, `RequiredBy=` and `UpheldBy=`.
     pub install: Vec<String>,
     pub links: Vec<Link>,
@@ -86,126 +112,44 @@ pub enum Autostart {
     Manual,
 }
 
-#[derive(Debug)]
-pub struct Analysis {
-    pub units: Vec<Unit>,
-    /// One `After=`/`Before=` cycle, each unit waiting for the next; empty when ordering is consistent.
-    pub cycle: Vec<String>,
-}
-
-/// Analyses `(file name, content)` pairs as one set of units.
-pub fn analyze(sources: impl IntoIterator<Item = (String, String)>) -> Analysis {
-    let mut units: Vec<Unit> = sources
-        .into_iter()
-        .map(|(file, text)| Unit::parse(file, &text))
-        .collect();
-    units.sort_by(|a, b| a.file.cmp(&b.file));
-    let files: Vec<String> = units.iter().map(|unit| unit.file.clone()).collect();
-
-    let targets: Vec<Vec<Option<usize>>> = {
-        let index: HashMap<&str, usize> = units
-            .iter()
-            .enumerate()
-            .flat_map(|(i, unit)| [(unit.file.as_str(), i), (unit.service.as_str(), i)])
-            .collect();
-        units
-            .iter()
-            .enumerate()
-            .map(|(i, unit)| {
-                unit.links
-                    .iter()
-                    .map(|link| index.get(link.target.as_str()).copied().filter(|&j| j != i))
-                    .collect()
-            })
-            .collect()
-    };
-
-    let mut predecessors = vec![Vec::new(); units.len()];
-    let mut pulled = vec![Vec::new(); units.len()];
-    for (i, unit) in units.iter().enumerate() {
-        for (link, target) in unit.links.iter().zip(&targets[i]) {
-            let Some(j) = *target else { continue };
-            if link.directives.contains(&Directive::After) {
-                predecessors[i].push(j);
-            }
-            if link.directives.contains(&Directive::Before) {
-                predecessors[j].push(i);
-            }
-            if link.directives.iter().any(|directive| directive.pulls()) {
-                pulled[i].push(j);
-            }
-        }
-    }
-
-    let batches = layer(&predecessors);
-    let cycle = find_cycle(&predecessors, &batches);
-
-    let mut autostart = vec![Autostart::Manual; units.len()];
-    let mut pending: Vec<usize> = (0..units.len())
-        .filter(|&i| !units[i].install.is_empty())
-        .collect();
-    for &i in &pending {
-        autostart[i] = Autostart::Enabled;
-    }
-    while let Some(i) = pending.pop() {
-        for &j in &pulled[i] {
-            if autostart[j] == Autostart::Manual {
-                autostart[j] = Autostart::Pulled;
-                pending.push(j);
-            }
-        }
-    }
-
-    for (i, unit) in units.iter_mut().enumerate() {
-        unit.batch = batches[i];
-        unit.autostart = autostart[i];
-        for (link, target) in unit.links.iter_mut().zip(&targets[i]) {
-            link.unit = target.map(|j| files[j].clone());
-            link.ordered = link.directives.iter().any(|directive| directive.orders())
-                || target
-                    .is_some_and(|j| predecessors[i].contains(&j) || predecessors[j].contains(&i));
-        }
-    }
-
-    Analysis {
-        units,
-        cycle: cycle.into_iter().map(|i| files[i].clone()).collect(),
-    }
-}
-
 impl Unit {
-    fn parse(file: String, text: &str) -> Self {
+    pub fn parse(file: String, text: &str) -> Self {
         let parsed = UnitFile::parse(text);
+        let group = section(&file).expect("validated Quadlet file name");
         let last = |section, key| {
             parsed
                 .values(section, key)
+                .next_back()
                 .filter(|value| !value.is_empty())
-                .last()
                 .map(str::to_owned)
         };
 
-        let stem = file.strip_suffix(SUFFIX).unwrap_or(&file);
-        let service = last("Container", "ServiceName");
-        let service = format!("{}.service", service.as_deref().unwrap_or(stem));
+        let (stem, extension) = file.rsplit_once('.').unwrap();
+        let service = match last(group, "ServiceName") {
+            Some(name) => format!("{name}.service"),
+            None if matches!(group, "Container" | "Kube") => format!("{stem}.service"),
+            None => match stem.strip_suffix('@') {
+                Some(name) => format!("{name}-{extension}@.service"),
+                None => format!("{stem}-{extension}.service"),
+            },
+        };
 
+        let mut positions = HashMap::new();
         let mut links: Vec<Link> = Vec::new();
         for directive in Directive::ALL {
             let targets = parsed
                 .values("Unit", directive.key())
                 .flat_map(str::split_whitespace);
             for target in targets {
-                let at = links
-                    .iter()
-                    .position(|link| link.target == target)
-                    .unwrap_or_else(|| {
-                        links.push(Link {
-                            target: target.to_owned(),
-                            unit: None,
-                            directives: Vec::new(),
-                            ordered: false,
-                        });
-                        links.len() - 1
+                let at = *positions.entry(target).or_insert_with(|| {
+                    links.push(Link {
+                        target: target.to_owned(),
+                        unit: None,
+                        directives: Vec::new(),
+                        ordered: false,
                     });
+                    links.len() - 1
+                });
                 if !links[at].directives.contains(&directive) {
                     links[at].directives.push(directive);
                 }
@@ -214,7 +158,7 @@ impl Unit {
 
         // An empty assignment resets a Quadlet list key.
         let mut networks: Vec<String> = Vec::new();
-        for value in parsed.values("Container", "Network") {
+        for value in parsed.values(group, "Network") {
             let name = value.split(':').next().unwrap_or_default();
             if value.is_empty() {
                 networks.clear();
@@ -222,6 +166,28 @@ impl Unit {
                 networks.push(name.to_owned());
             }
         }
+
+        let mut ports = Vec::new();
+        if matches!(group, "Container" | "Pod" | "Kube") {
+            for port in parsed.values(group, "PublishPort") {
+                if port.is_empty() {
+                    ports.clear();
+                } else {
+                    ports.push(port.to_owned());
+                }
+            }
+        }
+        let resource_name = match group {
+            "Pod" => last(group, "PodName"),
+            "Network" => last(group, "NetworkName"),
+            "Volume" => last(group, "VolumeName"),
+            _ => None,
+        };
+        let conflicts = parsed
+            .values("Unit", "Conflicts")
+            .flat_map(str::split_whitespace)
+            .map(str::to_owned)
+            .collect();
 
         let mut install: Vec<String> = Vec::new();
         for key in ["WantedBy", "RequiredBy", "UpheldBy"] {
@@ -236,11 +202,16 @@ impl Unit {
         }
 
         Self {
+            version: version(text),
+            problem: parsed.validate(group).err(),
             description: last("Unit", "Description"),
-            image: last("Container", "Image"),
+            image: last(group, "Image"),
             container_name: last("Container", "ContainerName"),
             pod: last("Container", "Pod"),
             networks,
+            ports,
+            resource_name,
+            conflicts,
             install,
             links,
             batch: None,
@@ -251,39 +222,150 @@ impl Unit {
     }
 }
 
-/// Layers units so each one comes after all of its predecessors; units behind a cycle stay unplaced.
-fn layer(predecessors: &[Vec<usize>]) -> Vec<Option<usize>> {
-    let mut batches = vec![None; predecessors.len()];
-    for level in 0.. {
-        let ready: Vec<usize> = (0..predecessors.len())
-            .filter(|&i| batches[i].is_none())
-            .filter(|&i| predecessors[i].iter().all(|&p| batches[p].is_some()))
-            .collect();
-        if ready.is_empty() {
-            break;
-        }
-        for i in ready {
-            batches[i] = Some(level);
+pub fn analyze(units: &mut [&mut Unit]) -> Vec<String> {
+    units.sort_unstable_by(|a, b| a.file.cmp(&b.file));
+    let n = units.len();
+    let mut index = HashMap::with_capacity(n * 2);
+    for (i, unit) in units.iter().enumerate() {
+        index.insert(unit.file.as_str(), Some(i));
+        index
+            .entry(unit.service.as_str())
+            .and_modify(|v| *v = None)
+            .or_insert(Some(i));
+    }
+    let mut successors = vec![Vec::new(); n];
+    let mut predecessors = vec![Vec::new(); n];
+    let mut ordered = HashSet::new();
+    let mut pulled = vec![Vec::new(); n];
+    let mut targets = Vec::new();
+    for (i, unit) in units.iter().enumerate() {
+        for link in &unit.links {
+            let target = index
+                .get(link.target.as_str())
+                .copied()
+                .flatten()
+                .filter(|&j| j != i);
+            targets.push(target);
+            let Some(j) = target else { continue };
+            for &d in &link.directives {
+                if d.orders() {
+                    let (from, to) = if d == Directive::After {
+                        (j, i)
+                    } else {
+                        (i, j)
+                    };
+                    successors[from].push(to);
+                    predecessors[to].push(from);
+                    ordered.insert((i.min(j), i.max(j)));
+                } else if d.pulls() {
+                    pulled[i].push(j);
+                }
+            }
         }
     }
-    batches
+    let mut remaining: Vec<_> = predecessors.iter().map(Vec::len).collect();
+    let mut ready: VecDeque<_> = (0..n).filter(|&i| remaining[i] == 0).collect();
+    let mut levels = vec![0; n];
+    while let Some(i) = ready.pop_front() {
+        for &j in &successors[i] {
+            levels[j] = levels[j].max(levels[i] + 1);
+            remaining[j] -= 1;
+            if remaining[j] == 0 {
+                ready.push_back(j);
+            }
+        }
+    }
+    let cycle = find_cycle(&predecessors, &remaining)
+        .into_iter()
+        .map(|i| units[i].file.clone())
+        .collect();
+    let mut pending = Vec::new();
+    let files: Vec<_> = units.iter().map(|u| u.file.clone()).collect();
+    let mut targets = targets.into_iter();
+    for (i, unit) in units.iter_mut().enumerate() {
+        unit.batch = (remaining[i] == 0).then_some(levels[i]);
+        unit.autostart = if unit.install.is_empty() {
+            Autostart::Manual
+        } else {
+            pending.push(i);
+            Autostart::Enabled
+        };
+        for link in &mut unit.links {
+            let target = targets.next().unwrap();
+            link.unit = target.map(|j| files[j].clone());
+            link.ordered = link.directives.iter().any(|d| d.orders())
+                || target.is_some_and(|j| ordered.contains(&(i.min(j), i.max(j))));
+        }
+    }
+    while let Some(i) = pending.pop() {
+        for &j in &pulled[i] {
+            if units[j].autostart == Autostart::Manual {
+                units[j].autostart = Autostart::Pulled;
+                pending.push(j);
+            }
+        }
+    }
+    cycle
 }
 
-fn find_cycle(predecessors: &[Vec<usize>], batches: &[Option<usize>]) -> Vec<usize> {
-    let Some(mut at) = batches.iter().position(Option::is_none) else {
+pub fn check_order<'a>(
+    units: impl Iterator<Item = &'a Unit>,
+    file: &str,
+    target: &str,
+    direction: Directive,
+) -> Result<(), &'static str> {
+    let mut resolved = None;
+    let mut next: HashMap<&str, Vec<&str>> = HashMap::new();
+    for unit in units {
+        let source = unit.file.as_str();
+        if (source == target || unit.service == target) && resolved.replace(source).is_some() {
+            return Err("目标服务名对应多个文件");
+        }
+        for link in &unit.links {
+            let Some(named) = link.unit.as_deref() else {
+                continue;
+            };
+            for &d in &link.directives {
+                if d == direction {
+                    next.entry(source).or_default().push(named);
+                } else if d.orders() {
+                    next.entry(named).or_default().push(source);
+                }
+            }
+        }
+    }
+    let Some(start) = resolved else { return Ok(()) };
+    let mut pending = vec![start];
+    let mut visited = HashSet::new();
+    while let Some(at) = pending.pop() {
+        if at == file {
+            return Err("添加后将形成 After / Before 启动顺序环");
+        }
+        if visited.insert(at)
+            && let Some(others) = next.get(at)
+        {
+            pending.extend(others);
+        }
+    }
+    Ok(())
+}
+
+fn find_cycle(predecessors: &[Vec<usize>], remaining: &[usize]) -> Vec<usize> {
+    let Some(mut at) = remaining.iter().position(|&n| n != 0) else {
         return Vec::new();
     };
     let mut path = Vec::new();
+    let mut seen = vec![None; remaining.len()];
     loop {
-        if let Some(start) = path.iter().position(|&seen| seen == at) {
+        if let Some(start) = seen[at] {
             return path.split_off(start);
         }
+        seen[at] = Some(path.len());
         path.push(at);
-        // An unplaced unit always has an unplaced predecessor.
-        let Some(&next) = predecessors[at].iter().find(|&&p| batches[p].is_none()) else {
-            return Vec::new();
-        };
-        at = next;
+        at = *predecessors[at]
+            .iter()
+            .find(|&&p| remaining[p] != 0)
+            .expect("unplaced predecessor");
     }
 }
 
@@ -291,12 +373,18 @@ fn find_cycle(predecessors: &[Vec<usize>], batches: &[Option<usize>]) -> Vec<usi
 mod tests {
     use super::*;
 
+    struct Analysis {
+        units: Vec<Unit>,
+        cycle: Vec<String>,
+    }
+
     fn analyze_units(sources: &[(&str, &str)]) -> Analysis {
-        analyze(
-            sources
-                .iter()
-                .map(|(file, text)| (file.to_string(), text.to_string())),
-        )
+        let mut units: Vec<_> = sources
+            .iter()
+            .map(|(file, text)| Unit::parse(file.to_string(), text))
+            .collect();
+        let cycle = analyze(&mut units.iter_mut().collect::<Vec<_>>());
+        Analysis { units, cycle }
     }
 
     fn unit<'a>(analysis: &'a Analysis, file: &str) -> &'a Unit {
@@ -492,5 +580,63 @@ mod tests {
         assert_eq!(autostart("db.container"), Autostart::Pulled);
         assert_eq!(autostart("cache.container"), Autostart::Pulled);
         assert_eq!(autostart("idle.container"), Autostart::Manual);
+    }
+
+    #[test]
+    fn quadlet_types_have_distinct_services_and_required_fields() {
+        for (file, body, service) in [
+            (
+                "test.container",
+                "[Container]\nRootfs=/srv/os",
+                "test.service",
+            ),
+            ("test.kube", "[Kube]\nYaml=kube.yaml", "test.service"),
+            ("test.pod", "[Pod]", "test-pod.service"),
+            ("test@.network", "[Network]", "test-network@.service"),
+            ("test.volume", "[Volume]", "test-volume.service"),
+            ("test.image", "[Image]\nImage=x", "test-image.service"),
+            (
+                "test.build",
+                "[Build]\nImageTag=local\nFile=/srv/Containerfile",
+                "test-build.service",
+            ),
+            (
+                "test.artifact",
+                "[Artifact]\nArtifact=example.org/a:1",
+                "test-artifact.service",
+            ),
+            (
+                "test.pod",
+                "[Pod]\nServiceName=override",
+                "override.service",
+            ),
+        ] {
+            let unit = Unit::parse(file.into(), body);
+            assert_eq!(unit.service, service);
+            assert_eq!(unit.problem, None);
+        }
+        for (file, body) in [
+            ("test.container", "[Container]\nImage=x\nImage="),
+            ("test.container", "[Container]\nImage=x\nRootfs=y"),
+            ("test.kube", "[Kube]"),
+            ("test.volume", "[Network]"),
+            ("test.build", "[Build]\nImageTag=x"),
+        ] {
+            assert!(Unit::parse(file.into(), body).problem.is_some());
+        }
+    }
+
+    #[test]
+    fn ambiguous_service_names_do_not_resolve_to_an_arbitrary_file() {
+        let analysis = analyze_units(&[
+            ("test.container", "[Container]\nImage=x"),
+            ("test.kube", "[Kube]\nYaml=y"),
+            ("db.container", "[Unit]\nAfter=test.service test.kube"),
+        ]);
+        assert_eq!(link(&analysis, "db.container", "test.service").unit, None);
+        assert_eq!(
+            link(&analysis, "db.container", "test.kube").unit.as_deref(),
+            Some("test.kube")
+        );
     }
 }

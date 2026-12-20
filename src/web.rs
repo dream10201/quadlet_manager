@@ -12,11 +12,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
 use serde::{Deserialize, Serialize};
 
-use crate::quadlet::{self, Directive, Unit};
-use crate::store::{Skipped, Store, UnitName};
+use crate::quadlet::{Directive, Unit, version};
+use crate::store::{MAX_SIZE, Store, UnitName};
 use crate::unitfile::{self, EditError, UnitFile};
 
-const ASSETS: [(&str, &str, &str); 5] = [
+const ASSETS: [(&str, &str, &str); 9] = [
     (
         "index.html",
         "text/html; charset=utf-8",
@@ -31,6 +31,26 @@ const ASSETS: [(&str, &str, &str); 5] = [
         "app.js",
         "text/javascript; charset=utf-8",
         include_str!("../static/app.js"),
+    ),
+    (
+        "editor.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/editor.js"),
+    ),
+    (
+        "quadlet.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/quadlet.js"),
+    ),
+    (
+        "reference.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/reference.js"),
+    ),
+    (
+        "analysis.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../static/analysis.js"),
     ),
     (
         "layout.js",
@@ -55,19 +75,19 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/", get(index))
         .route("/static/{name}", get(asset))
         .route("/api/graph", get(graph))
-        .route("/api/units/{unit}/file", get(read_file).put(write_file))
+        .route(
+            "/api/units/{unit}/file",
+            get(read_file).put(write_file).post(create_file),
+        )
         .route("/api/units/{unit}/deps", post(edit_dependency))
-        .layer(DefaultBodyLimit::max(1 << 20))
+        .layer(DefaultBodyLimit::max(6 * MAX_SIZE + 1024))
         .layer(middleware::map_response(harden))
         .with_state(store)
 }
 
-#[derive(Serialize)]
-struct Graph {
-    dir: String,
-    units: Vec<Unit>,
-    cycle: Vec<String>,
-    skipped: Vec<Skipped>,
+#[derive(Deserialize)]
+struct NewFile {
+    content: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -87,6 +107,9 @@ struct DependencyEdit {
     op: Op,
     directive: Directive,
     target: String,
+    version: Option<String>,
+    #[serde(default)]
+    with_after: bool,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +122,8 @@ enum Op {
 enum ApiError {
     NotFound,
     Conflict,
+    Exists,
+    TooLarge,
     Invalid(String),
     Internal(String),
 }
@@ -107,9 +132,11 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, error) = match self {
             Self::NotFound => (StatusCode::NOT_FOUND, "单元不存在".to_owned()),
+            Self::Exists => (StatusCode::CONFLICT, "同名文件已存在".to_owned()),
+            Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "文件超过 1 MiB".to_owned()),
             Self::Conflict => (
                 StatusCode::CONFLICT,
-                "文件已在磁盘上被修改，请重新加载后再保存".to_owned(),
+                "磁盘文件已变化，未覆盖。请保留草稿并重新打开文件核对".to_owned(),
             ),
             Self::Invalid(message) => (StatusCode::BAD_REQUEST, message),
             Self::Internal(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
@@ -127,6 +154,10 @@ impl From<io::Error> for ApiError {
     fn from(error: io::Error) -> Self {
         match error.kind() {
             io::ErrorKind::NotFound => Self::NotFound,
+            io::ErrorKind::AlreadyExists => Self::Exists,
+            io::ErrorKind::ResourceBusy => Self::Conflict,
+            io::ErrorKind::FileTooLarge => Self::TooLarge,
+            io::ErrorKind::InvalidInput => Self::Invalid(error.to_string()),
             io::ErrorKind::InvalidData => Self::Invalid("文件不是有效的 UTF-8 文本".to_owned()),
             _ => Self::Internal(error.to_string()),
         }
@@ -144,7 +175,11 @@ impl From<EditError> for ApiError {
 
 impl From<JsonRejection> for ApiError {
     fn from(rejection: JsonRejection) -> Self {
-        Self::Invalid(rejection.body_text())
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::TooLarge
+        } else {
+            Self::Invalid(rejection.body_text())
+        }
     }
 }
 
@@ -171,19 +206,25 @@ fn serve(name: &str, request: &HeaderMap) -> Response {
     }
 }
 
-async fn graph(State(store): State<Arc<Store>>) -> Result<Json<Graph>, ApiError> {
+async fn graph(State(store): State<Arc<Store>>, headers: HeaderMap) -> Result<Response, ApiError> {
     blocking(move || {
-        let dir = store.dir().display().to_string();
-        let scan = store
-            .scan()
-            .map_err(|error| ApiError::Internal(format!("无法读取目录 {dir}：{error}")))?;
-        let analysis = quadlet::analyze(scan.sources);
-        Ok(Json(Graph {
-            dir,
-            units: analysis.units,
-            cycle: analysis.cycle,
-            skipped: scan.skipped,
-        }))
+        let snapshot = store.scan().map_err(|error| {
+            ApiError::Internal(format!("无法读取目录 {}：{error}", store.dir().display()))
+        })?;
+        let tag = [(header::ETAG, &snapshot.etag)];
+        if headers
+            .get(header::IF_NONE_MATCH)
+            .is_some_and(|v| v == snapshot.etag.as_str())
+        {
+            Ok((StatusCode::NOT_MODIFIED, tag).into_response())
+        } else {
+            Ok((
+                tag,
+                [(header::CONTENT_TYPE, "application/json")],
+                snapshot.body,
+            )
+                .into_response())
+        }
     })
     .await
 }
@@ -203,6 +244,36 @@ async fn read_file(
     .await
 }
 
+fn validate(name: &UnitName, content: &str) -> Result<(), ApiError> {
+    if content.len() > MAX_SIZE {
+        return Err(ApiError::TooLarge);
+    }
+    UnitFile::parse(content)
+        .validate(name.group())
+        .map_err(ApiError::Invalid)
+}
+
+async fn create_file(
+    State(store): State<Arc<Store>>,
+    Path(unit): Path<String>,
+    body: Result<Json<NewFile>, JsonRejection>,
+) -> Result<(StatusCode, Json<Saved>), ApiError> {
+    let name =
+        UnitName::parse(&unit).ok_or_else(|| ApiError::Invalid("文件名或扩展名无效".into()))?;
+    let Json(body) = body?;
+    blocking(move || {
+        validate(&name, &body.content)?;
+        store.create(&name, &body.content)?;
+        Ok((
+            StatusCode::CREATED,
+            Json(Saved {
+                version: version(&body.content),
+            }),
+        ))
+    })
+    .await
+}
+
 async fn write_file(
     State(store): State<Arc<Store>>,
     Path(unit): Path<String>,
@@ -210,11 +281,9 @@ async fn write_file(
 ) -> Result<Json<Saved>, ApiError> {
     let name = UnitName::parse(&unit).ok_or(ApiError::NotFound)?;
     let Json(body) = body?;
-    if !UnitFile::parse(&body.content).has_section("Container") {
-        return Err(ApiError::Invalid("缺少 [Container] 段，未保存".to_owned()));
-    }
     blocking(move || {
-        let saved = store.update(&name, |current| {
+        validate(&name, &body.content)?;
+        let saved = store.update(&name, None, |current| {
             if version(current) == body.version {
                 Ok(body.content)
             } else {
@@ -238,14 +307,39 @@ async fn edit_dependency(
     if matches!(edit.op, Op::Add) && !is_unit_name(&edit.target) {
         return Err(ApiError::Invalid("目标单元名不合法".to_owned()));
     }
+    if edit.with_after && !(matches!(edit.op, Op::Add) && edit.directive.pulls()) {
+        return Err(ApiError::Invalid("仅拉起依赖可同时添加 After".into()));
+    }
     let key = edit.directive.key();
     blocking(move || {
-        store.update(&name, |current| {
-            let edited = match edit.op {
-                Op::Add => unitfile::add_dependency(current, key, &edit.target),
-                Op::Remove => unitfile::remove_dependency(current, key, &edit.target),
-            };
-            edited.map_err(ApiError::from)
+        let order = match edit.op {
+            Op::Add if edit.with_after => Some((edit.target.as_str(), Directive::After)),
+            Op::Add if edit.directive.orders() => Some((edit.target.as_str(), edit.directive)),
+            _ => None,
+        };
+        store.update(&name, order, |current| {
+            if edit.version.is_some_and(|v| v != version(current)) {
+                return Err(ApiError::Conflict);
+            }
+            match edit.op {
+                Op::Remove => Ok(unitfile::remove_dependency(current, key, &edit.target)?),
+                Op::Add => {
+                    let source = Unit::parse(unit, current);
+                    if source.file == edit.target || source.service == edit.target {
+                        return Err(ApiError::Invalid("不能依赖自身".into()));
+                    }
+                    let mut next = unitfile::add_dependency(current, key, &edit.target)?;
+                    if edit.with_after
+                        && !source.links.iter().any(|link| {
+                            link.target == edit.target
+                                && link.directives.contains(&Directive::After)
+                        })
+                    {
+                        next = unitfile::add_dependency(&next, "After", &edit.target)?;
+                    }
+                    Ok(next)
+                }
+            }
         })?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -277,18 +371,18 @@ async fn harden(mut response: Response) -> Response {
     response
 }
 
-fn version(content: &str) -> String {
-    let mut hasher = DefaultHasher::new();
-    content.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
-
 /// Whether `target` can be written into a dependency list without changing the file's structure.
 fn is_unit_name(target: &str) -> bool {
     !target.is_empty()
-        && target
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"@._-".contains(&byte))
+        && target.len() <= 255
+        && target.split('\\').enumerate().all(|(i, part)| {
+            let simple = |b: u8| b.is_ascii_alphanumeric() || b"@.:_-".contains(&b);
+            part.bytes().all(simple)
+                && (i == 0
+                    || part.starts_with('x')
+                        && part.len() >= 3
+                        && part.as_bytes()[1..3].iter().all(u8::is_ascii_hexdigit))
+        })
 }
 
 #[cfg(test)]
@@ -550,5 +644,162 @@ mod tests {
         let (_, headers, _) = fixture.send(request).await;
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[tokio::test]
+    async fn graph_revalidates_and_tracks_external_changes() {
+        let fixture = Fixture::new();
+        let request = |tag: &str| {
+            Request::get("/api/graph")
+                .header(header::IF_NONE_MATCH, tag)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (_, headers, body) = fixture.send(request("")).await;
+        let tag = headers[header::ETAG].to_str().unwrap();
+        let graph: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            graph["units"][0]["version"],
+            fixture.get("/api/units/app.container/file").await.1["version"]
+        );
+        let (status, _, body) = fixture.send(request(tag)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+
+        let replacement = fixture.dir.write("tmp", DB.replace("=db", "=pg"));
+        std::fs::rename(replacement, fixture.dir.path().join("db.container")).unwrap();
+        let (status, headers, body) = fixture.send(request(tag)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(headers[header::ETAG], tag);
+        let graph: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(graph["units"][1]["image"], "pg");
+        fixture.dir.write("db.container", DB.replace("=db", "=sql"));
+        assert_eq!(
+            fixture.get("/api/graph").await.1["units"][1]["image"],
+            "sql"
+        );
+        std::fs::remove_file(fixture.dir.path().join("db.container")).unwrap();
+        let graph = fixture.get("/api/graph").await.1;
+        assert_eq!(graph["units"].as_array().unwrap().len(), 1);
+        assert!(graph["units"][0]["links"][0]["unit"].is_null());
+        assert_eq!(graph["units"][0]["batch"], 0);
+        fixture.dir.write("db.container", DB);
+        assert_eq!(fixture.get("/api/graph").await.1["units"][0]["batch"], 1);
+    }
+
+    #[tokio::test]
+    async fn create_checks_type_and_never_overwrites() {
+        let fixture = Fixture::new();
+        let uri = "/api/units/site.network/file";
+        for text in [
+            APP,
+            "[Network]\nBroken",
+            "[Network]\nDriver=x\0",
+            "Driver=x\n[Network]",
+        ] {
+            assert_eq!(
+                fixture
+                    .json(Method::POST, uri, json!({"content":text}))
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let body = json!({"content":"[Network]\nDriver=bridge\n"});
+        let (status, saved) = fixture.json(Method::POST, uri, body).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(fixture.get(uri).await.1["version"], saved["version"]);
+        assert_eq!(
+            fixture
+                .json(Method::POST, uri, json!({"content":"[Network]"}))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(fixture.file("site.network"), "[Network]\nDriver=bridge\n");
+        for invalid in [
+            "site.conf",
+            "..%2Fa.network",
+            "hidden.service",
+            ".local.network",
+        ] {
+            assert_eq!(
+                fixture
+                    .json(
+                        Method::POST,
+                        &format!("/api/units/{invalid}/file"),
+                        json!({"content":"[Network]"})
+                    )
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_edit_checks_versions_and_cycles_before_writing() {
+        let fixture = Fixture::new();
+        let uri = "/api/units/db.container/deps";
+        let mut body = json!({"op":"add","directive":"Wants","target":"app.service","with_after":true,"version":"old"});
+        assert_eq!(
+            fixture.json(Method::POST, uri, body.clone()).await.0,
+            StatusCode::CONFLICT
+        );
+        body["version"] = json!(version(DB));
+        assert_eq!(
+            fixture.json(Method::POST, uri, body.clone()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(fixture.file("db.container"), DB);
+        fixture.dir.write(
+            "cache.container",
+            "[Unit]\nAfter=app.service\n[Container]\nImage=cache\n",
+        );
+        body["target"] = json!("cache.container");
+        assert_eq!(
+            fixture.json(Method::POST, uri, body.clone()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(fixture.file("db.container"), DB);
+        body["target"] = json!("network-online.target");
+        assert_eq!(
+            fixture.json(Method::POST, uri, body.clone()).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            fixture.file("db.container"),
+            format!("[Unit]\nWants=network-online.target\nAfter=network-online.target\n\n{DB}")
+        );
+        body["op"] = json!("remove");
+        body["with_after"] = json!(false);
+        assert_eq!(
+            fixture.json(Method::POST, uri, body).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
+    async fn graph_exposes_conflict_inputs_without_environment_or_credentials() {
+        let fixture = Fixture::new();
+        fixture.dir.write("app.container", "[Unit]\nConflicts=db.service cache.service\n[Container]\nImage=demo\nEnvironment=PASSWORD=private-value\nPublishPort=444:443\nPublishPort=\nPublishPort=127.0.0.1:9090:90\n");
+        fixture
+            .dir
+            .write("site.pod", "[Pod]\nPodName=site\nPublishPort=9090:80\n");
+        fixture.dir.write(
+            "source.image",
+            "[Image]\nImage=example.org/source\nCreds=test:private-value\n",
+        );
+        let (status, graph) = fixture.get("/api/graph").await;
+        assert_eq!(status, StatusCode::OK);
+        let units = &graph["units"];
+        assert_eq!(units[0]["ports"], json!(["127.0.0.1:9090:90"]));
+        assert_eq!(
+            units[0]["conflicts"],
+            json!(["db.service", "cache.service"])
+        );
+        assert_eq!(units[2]["resource_name"], "site");
+        assert_eq!(units[2]["ports"], json!(["9090:80"]));
+        assert!(!graph.to_string().contains("private-value"));
     }
 }

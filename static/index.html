@@ -10,16 +10,73 @@
 </head>
 <body>
 <header class="topbar">
+  <img src="static/favicon.svg" width="26" height="26" alt="">
   <h1>Quadlet Manager</h1>
   <code id="dir" class="dir"></code>
   <span id="stats" class="stats"></span>
-  <input id="search" type="search" placeholder="筛选单元、镜像、网络…" aria-label="筛选单元" autocomplete="off">
-  <button id="refresh" type="button">刷新</button>
+  <input id="search" type="search" placeholder="搜索文件、镜像或网络" aria-label="筛选单元" autocomplete="off">
+  <button id="new" class="primary" type="button" disabled>＋ 新建</button>
 </header>
 <main>
-  <section id="board" class="board" aria-label="启动顺序与依赖"></section>
+  <section id="board" class="board" aria-label="文件与依赖"></section>
   <aside id="panel" class="panel" aria-label="详情"></aside>
+  <section id="workspace" class="workspace" aria-label="文件编辑" hidden>
+    <header class="panel-head">
+      <div>
+        <h2 id="filename"></h2>
+        <code id="service"></code>
+      </div>
+      <button id="readout" type="button" aria-controls="analysis" aria-pressed="true">解读</button>
+      <button id="deps" type="button">依赖</button>
+      <button id="close" class="close" type="button" aria-label="关闭">×</button>
+    </header>
+    <div class="file-bar">
+      <span id="status" class="file-status" role="status"></span>
+      <button id="complete" type="button" title="Ctrl + Space">补全</button>
+      <button id="revert" type="button">撤销修改</button>
+      <button id="save" type="button" class="primary" title="Ctrl / ⌘ + S">保存</button>
+    </div>
+    <div id="source" class="source">
+      <pre id="numbers" aria-hidden="true"></pre>
+      <pre id="syntax" aria-hidden="true"></pre>
+      <textarea id="editor" aria-label="单元文件内容" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" wrap="off"></textarea>
+      <div id="suggestions" role="listbox" aria-label="补全建议" hidden></div>
+    </div>
+    <div class="file-info">
+      <span id="position"></span><span id="checks"></span><span class="keys">Ctrl + Space 补全 · Tab 采纳 · Ctrl + S 保存</span>
+    </div>
+    <aside id="analysis" aria-label="配置解读">
+      <div class="analysis-title">
+        <h2>配置解读</h2>
+        <a id="manual" target="_blank" rel="noreferrer">官方文档 ↗</a>
+      </div>
+      <p id="summary"></p>
+      <div id="diagnostics"></div>
+      <section id="current-option">
+        <strong id="current-name"></strong>
+        <p id="current-help"></p>
+      </section>
+      <details id="options">
+        <summary id="options-label">逐项说明</summary>
+        <div id="option-list"></div>
+      </details>
+    </aside>
+  </section>
 </main>
+<dialog id="create" aria-labelledby="create-title">
+  <form id="new-form">
+    <h2 id="create-title">新建 Quadlet 文件</h2>
+    <div class="name-input">
+      <input id="name" type="text" placeholder="文件名" aria-label="文件名" required maxlength="240" autocomplete="off" autofocus>
+      <select id="type" aria-label="文件类型"></select>
+    </div>
+    <p class="hint">选择模板后可继续编辑，保存时创建文件。</p>
+    <div class="actions">
+      <button id="cancel" type="button">取消</button>
+      <button class="primary" type="submit">使用模板</button>
+    </div>
+  </form>
+</dialog>
 <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>

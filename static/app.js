@@ -1,17 +1,11 @@
+import { dirty, draft, initEditor, saving } from "./editor.js";
+import { TYPES } from "./quadlet.js";
+import { conflicts, directoryIndex, PULLS } from "./analysis.js";
 import { NODE, arrange, strength } from "./layout.js";
+import { meaning } from "./reference.js";
 
-const HELP = {
-  Requires:
-    "强依赖：启动本服务会一起启动它；它启动失败则本服务失败；它被停止时本服务也停止。只管“要不要”，不管先后顺序，通常配合 After 使用。",
-  Wants: "弱依赖：启动本服务会顺带启动它，但它失败或不存在都不影响本服务。推荐的默认选择。",
-  After: "只定顺序：如果两者都要启动，等它启动完成后才启动本服务。不会主动拉起它。",
-  Before: "只定顺序：本服务先于它启动。不会主动拉起它。",
-  BindsTo: "最强依赖：它无论因何停止（包括崩溃退出），本服务都立刻停止。通常配合 After 使用。",
-  PartOf:
-    "单向联动：停止/重启它时，本服务也跟着停止/重启；反过来操作本服务不影响它。不影响启动，也不管顺序。",
-};
-const DIRECTIVES = Object.keys(HELP);
-const PULLS = ["Requires", "Wants", "BindsTo"];
+const DIRECTIVES = ["Requires", "Wants", "After", "Before", "BindsTo", "PartOf"];
+const HELP = Object.fromEntries(DIRECTIVES.map((key) => [key, meaning("Unit", key)]));
 const LEGEND = [
   ["strong", "Requires / BindsTo：强依赖"],
   ["weak", "Wants：弱依赖"],
@@ -23,10 +17,11 @@ const HEADER = 30;
 
 const state = {
   graph: null,
-  snapshot: "",
+  etag: null,
+  units: new Map(),
   error: null,
   selected: null,
-  tab: "deps",
+  tab: "file",
   query: "",
   network: null,
   form: { directive: DIRECTIVES[0], target: null },
@@ -34,7 +29,7 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 const stem = (file) => file.replace(/\.container$/, "");
-const unitOf = (file) => state.graph?.units.find((unit) => unit.file === file);
+const unitOf = (file) => state.units.get(file);
 const pulls = (link) => link.directives.some((directive) => PULLS.includes(directive));
 const risky = (link) => pulls(link) && !link.ordered;
 
@@ -87,117 +82,103 @@ function toast(message, kind = "info") {
   toastTimer = setTimeout(() => (element.hidden = true), kind === "error" ? 8000 : 4000);
 }
 
-// ---------------------------------------------------------------- file editor
+const editor = initEditor({
+  request: (file, options) => api(fileUrl(file, "file"), options),
+  units: () => state.graph.units,
+  index: () => state.index,
+  readDirectory,
+  toast,
+});
 
-const editor = {
-  file: null,
-  saved: "",
-  version: null,
-  area: h("textarea", {
-    className: "editor",
-    spellcheck: false,
-    wrap: "off",
-    "aria-label": "单元文件内容",
-    oninput: () => syncEditor(),
-  }),
-  status: h("span", { className: "file-status" }),
-  revert: h("button", { type: "button", onclick: () => loadEditor(state.selected) }, "还原"),
-  save: h("button", { type: "button", className: "primary", onclick: () => saveEditor() }, "保存"),
-};
-
-const dirty = () => editor.file !== null && editor.area.value !== editor.saved;
-
-function syncEditor() {
-  const loaded = editor.file !== null;
-  editor.area.disabled = !loaded;
-  editor.save.disabled = editor.revert.disabled = !dirty();
-  editor.status.textContent = !loaded ? "加载中…" : dirty() ? "有未保存的修改" : "与磁盘一致";
-  editor.status.classList.toggle("dirty", dirty());
-}
-
-function resetEditor() {
-  editor.file = null;
-  editor.area.value = "";
-  syncEditor();
-}
-
-async function loadEditor(file) {
-  resetEditor();
+let generation = 0;
+async function readDirectory() {
+  const id = ++generation;
   try {
-    const { content, version } = await api(fileUrl(file, "file"));
-    if (state.selected !== file) return;
-    Object.assign(editor, { file, saved: content, version });
-    editor.area.value = content;
-  } catch (error) {
-    if (state.selected === file) editor.status.textContent = `加载失败：${error.message}`;
-    return;
-  }
-  syncEditor();
-}
-
-async function saveEditor() {
-  const { file, version } = editor;
-  const content = editor.area.value;
-  editor.save.disabled = true;
-  try {
-    const saved = await api(fileUrl(file, "file"), { method: "PUT", body: { content, version } });
-    if (editor.file === file) Object.assign(editor, { saved: content, version: saved.version });
-    toast(`已写入 ${file}，daemon-reload 后生效`);
-    await refresh();
-  } catch (error) {
-    toast(`保存失败：${error.message}`, "error");
-  }
-  syncEditor();
-}
-
-// ---------------------------------------------------------------- actions
-
-async function refresh() {
-  try {
-    const graph = await api("api/graph");
-    const snapshot = JSON.stringify(graph);
+    const response = await fetch("api/graph", {
+      headers: state.etag ? { "If-None-Match": state.etag } : {},
+    });
+    if (response.status === 304) return;
+    const graph = await response.json();
+    if (id !== generation) return;
+    if (!response.ok) throw new Error(graph.error ?? "HTTP " + response.status);
+    state.graph = graph;
+    state.etag = response.headers.get("ETag");
     state.error = null;
-    if (snapshot === state.snapshot) return;
-    Object.assign(state, { graph, snapshot });
-    if (state.selected && !unitOf(state.selected)) {
+    state.index = directoryIndex(graph.units);
+    state.units = state.index.files;
+    state.dependents = new Map();
+    for (const other of graph.units) {
+      other.search = [other.file, other.service, other.description, other.image, other.container_name, ...other.networks]
+        .join("\n").toLowerCase();
+      for (const link of other.links) {
+        if (!link.unit) continue;
+        if (!state.dependents.has(link.unit)) state.dependents.set(link.unit, []);
+        state.dependents.get(link.unit).push({ other, link });
+      }
+    }
+    state.issues = issues();
+    state.flagged = new Set(state.issues.map((issue) => issue.file));
+    const selected = unitOf(state.selected);
+    if (state.selected && !selected && !dirty() && !saving()) {
       state.selected = null;
-      resetEditor();
+      state.tab = "file";
+      editor.load(null);
       syncHash();
+    } else {
+      if (!selected && dirty()) state.tab = "file";
+      editor.reconcile(selected);
     }
   } catch (error) {
-    if (state.graph) return toast(`刷新失败：${error.message}`, "error");
+    if (id !== generation) return;
+    if (state.graph) return toast("目录读取失败：" + error.message, "error");
     state.error = error.message;
   }
   render();
 }
 
-function select(file) {
+function select(file, create = false) {
   if (file === state.selected) return;
-  if (dirty() && !confirm("放弃未保存的文件修改？")) return syncHash();
+  if (saving() || (dirty() && !confirm("放弃未保存的文件修改？"))) return syncHash();
+  const wasEditing = editing();
   state.selected = file;
-  resetEditor();
+  if (!file || create) state.tab = "file";
   syncHash();
+  if (wasEditing !== editing()) renderBoard();
   renderPanel();
+  editor.load(editing() ? file : null, create);
   decorate();
   reveal();
 }
 
-async function editDependency(op, directive, target) {
+const editing = () => state.selected !== null && state.tab === "file";
+function changeTab(tab) {
+  if (tab === state.tab || saving()) return;
+  state.tab = tab;
+  render();
+  if (editing() && editor.current() !== state.selected) editor.load(state.selected);
+}
+
+let writing = false;
+async function editDependency(op, directive, target, with_after = false) {
+  if (writing || dirty()) return;
   const file = state.selected;
+  const version = unitOf(file).version;
+  writing = true;
   try {
-    await api(fileUrl(file, "deps"), { method: "POST", body: { op, directive, target } });
-    toast(`已写入 ${file}，daemon-reload 后生效`);
-    resetEditor();
-    await refresh();
+    await api(fileUrl(file, "deps"), { method: "POST", body: { op, directive, target, version, with_after } });
+    toast("已保存 " + file);
   } catch (error) {
-    toast(`${op === "add" ? "添加" : "删除"}失败：${error.message}`, "error");
+    toast(error.message, "error");
+  } finally {
+    await readDirectory();
+    writing = false;
   }
 }
 
 function hashFile() {
   try {
     const file = decodeURIComponent(location.hash.slice(1));
-    return unitOf(file) ? file : null;
+    return unitOf(file) || file === state.selected ? file : null;
   } catch {
     return null;
   }
@@ -210,8 +191,6 @@ function syncHash() {
   else history.pushState(null, "", location.pathname + location.search);
 }
 
-// ---------------------------------------------------------------- rendering
-
 function issues() {
   const { cycle, skipped, units } = state.graph;
   const found = [];
@@ -223,14 +202,10 @@ function issues() {
     found.push({ level: "error", text: `无法分析 ${file}：${reason}` });
   }
   for (const unit of units) {
-    for (const link of unit.links.filter(risky)) {
-      const target = link.unit ? stem(link.unit) : link.target;
-      found.push({
-        level: "warn",
-        file: unit.file,
-        text: `${stem(unit.file)} 会拉起 ${target}，但两者没有 After / Before 顺序`,
-      });
-    }
+    if (unit.problem) found.push({ level: "error", file: unit.file, text: unit.file + " · " + unit.problem });
+    conflicts(unit, state.index, (_, message) => {
+      found.push({ level: "warn", file: unit.file, text: unit.file + " · " + message });
+    });
   }
   return found;
 }
@@ -252,7 +227,8 @@ function renderTop() {
   $("dir").textContent = graph?.dir ?? "";
   if (!graph) return $("stats").replaceChildren();
   const links = graph.units.reduce((sum, unit) => sum + unit.links.filter((l) => l.unit).length, 0);
-  const problems = issues().length;
+  const problems = state.issues.length;
+  $("new").disabled = false;
   const showIssues = () => {
     select(null);
     $("panel").scrollIntoView({ block: "nearest" });
@@ -260,13 +236,13 @@ function renderTop() {
   $("stats").replaceChildren(
     `${graph.units.length} 个单元 · ${links} 条单元间依赖 · `,
     problems
-      ? h("button", { type: "button", className: "link", onclick: showIssues }, `${problems} 个问题`)
-      : h("span", { className: "ok" }, "无问题"),
+      ? h("button", { type: "button", className: "link", onclick: showIssues }, `${problems} 项提示`)
+      : h("span", { className: "ok" }, "无静态提示"),
   );
 }
 
 function nodeButton(unit) {
-  const flagged = unit.batch == null || unit.links.some(risky);
+  const flagged = unit.batch == null || state.flagged.has(unit.file);
   const node = h(
     "button",
     {
@@ -275,9 +251,9 @@ function nodeButton(unit) {
       title: [unit.file, unit.description].filter(Boolean).join("\n"),
       onclick: () => select(unit.file),
     },
-    h("span", { className: "node-name" }, stem(unit.file)),
-    unit.autostart === "manual" && h("span", { className: "node-tag", title: "不随开机启动" }, "手动"),
-    flagged && h("span", { className: "node-flag", title: "存在依赖问题" }, "!"),
+    h("span", { className: "node-name" }, editing() ? unit.file : stem(unit.file)),
+    unit.autostart === "manual" && h("span", { className: "node-tag", title: "未推导出自动引入路径" }, "未引入"),
+    flagged && h("span", { className: "node-flag", title: "有静态检查提示" }, "!"),
   );
   node.dataset.file = unit.file;
   return node;
@@ -367,8 +343,15 @@ function renderBoard() {
     return board.replaceChildren(h("p", { className: state.error ? "alert error" : "empty" }, message));
   }
 
+  if (editing()) {
+    board.replaceChildren(
+      h("div", { className: "list-title" }, h("h2", null, "Quadlet 文件"), h("button", { type: "button", className: "link", onclick: () => select(null) }, "依赖图")),
+      h("div", { className: "files" }, graph.units.map(nodeButton)),
+    );
+    return;
+  }
   if (!graph.units.length) {
-    return board.replaceChildren(h("p", { className: "empty" }, `${graph.dir} 中没有 .container 文件。`));
+    return board.replaceChildren(h("p", { className: "empty" }, `${graph.dir} 中没有 Quadlet 文件。点击「新建」开始编辑。`));
   }
 
   const networks = new Map();
@@ -382,10 +365,13 @@ function renderBoard() {
       {
         type: "button",
         className: "filter",
+        "data-network": network,
         "aria-pressed": String(state.network === network),
         onclick: () => {
           state.network = state.network === network ? null : network;
-          renderBoard();
+          for (const filter of board.querySelectorAll(".filter")) {
+            filter.setAttribute("aria-pressed", String(filter.dataset.network === state.network));
+          }
           decorate();
         },
       },
@@ -407,7 +393,7 @@ function renderBoard() {
     arranged.standalone.length
       ? section(
           `独立单元 · ${arranged.standalone.length}`,
-          "与其他单元没有依赖关系。",
+          "未在 [Unit] 中声明与其他本地单元的依赖关系。",
           h("div", { className: "grid" }, arranged.standalone.map(nodeButton)),
         )
       : "",
@@ -419,10 +405,8 @@ function decorate() {
   const query = state.query.trim().toLowerCase();
   for (const node of document.querySelectorAll(".node")) {
     const unit = unitOf(node.dataset.file);
-    const text = [unit.file, unit.service, unit.description, unit.image, ...unit.networks]
-      .join("\n")
-      .toLowerCase();
-    const hit = text.includes(query) && (!state.network || unit.networks.includes(state.network));
+    const hit = unit.search.includes(query) && (editing() || !state.network || unit.networks.includes(state.network));
+    node.hidden = editing() && !hit;
     node.classList.toggle("dim", !hit);
     node.classList.toggle("selected", unit.file === state.selected);
   }
@@ -449,7 +433,7 @@ function explain(directives) {
   const has = (directive) => directives.includes(directive);
   const parts = [];
   if (has("BindsTo")) parts.push("启动时会拉起它，它一旦停止（含崩溃）本服务立刻停止");
-  else if (has("Requires")) parts.push("启动时会拉起它，它启动失败或被停止则本服务也失败/停止");
+  else if (has("Requires")) parts.push("启动时会拉起它，手动停止它时本服务也会停止");
   else if (has("Wants")) parts.push("启动时会顺带拉起它（它失败不影响本服务）");
   if (has("PartOf")) parts.push("重启/停止它时本服务会跟着重启/停止");
   if (has("After")) parts.push(pulls({ directives }) ? "会等它启动完成后再启动" : "只排序：等它启动完成后再启动，不会主动拉起它");
@@ -495,34 +479,38 @@ function dependencyForm(unit, locked) {
   const target = h("select", { "aria-label": "目标单元" }, targets.map((t) => h("option", null, t)));
   directive.value = state.form.directive;
   if (targets.includes(state.form.target)) target.value = state.form.target;
-  const hint = h("p", { className: "hint" }, HELP[directive.value]);
-  const remember = () => {
+  const after = h("input", { type: "checkbox" });
+  const label = h("label", null, after, "同时添加 After");
+  const hint = h("p", { className: "hint" });
+  const submit = h("button", { type: "submit", className: "primary" }, "添加");
+  const sync = () => {
     state.form = { directive: directive.value, target: target.value };
-    hint.textContent = HELP[directive.value];
+    const link = unit.links.find((l) => l.target === target.value || unitOf(l.unit)?.service === target.value);
+    const exists = link?.directives.includes(directive.value);
+    hint.textContent = exists ? "该依赖已存在。" : HELP[directive.value];
+    label.hidden = !PULLS.includes(directive.value) || link?.ordered;
+    if (label.hidden) after.checked = false;
+    submit.disabled = locked || !targets.length || !!exists;
   };
+  sync();
   return h(
     "form",
     {
       className: "add",
-      onchange: remember,
+      onchange: sync,
       onsubmit: (event) => {
         event.preventDefault();
-        editDependency("add", directive.value, target.value);
+        editDependency("add", directive.value, target.value, after.checked);
       },
     },
-    directive,
-    target,
-    h("button", { type: "submit", className: "primary", disabled: locked || !targets.length }, "添加"),
-    hint,
+    directive, target, submit, label, hint,
   );
 }
 
 function dependenciesTab(unit) {
   const locked = dirty();
   const links = [...unit.links].sort((a, b) => !a.unit - !b.unit);
-  const dependents = state.graph.units.flatMap((other) =>
-    other.links.filter((link) => link.unit === unit.file).map((link) => ({ other, link })),
-  );
+  const dependents = state.dependents.get(unit.file) ?? [];
   return [
     locked && h("p", { className: "alert warn" }, "文件有未保存的修改，保存或还原后才能在这里增删依赖。"),
     h("h3", null, "依赖于"),
@@ -549,18 +537,12 @@ function dependenciesTab(unit) {
   ];
 }
 
-function fileTab(unit) {
-  if (editor.file !== unit.file) loadEditor(unit.file);
-  return [editor.area, h("div", { className: "file-bar" }, editor.status, editor.revert, editor.save)];
-}
-
 function autostartText(unit) {
-  if (unit.autostart === "enabled") return `是，${unit.install.join(" ")}`;
-  if (unit.autostart === "manual") return "否，没有 [Install]，也没有自启单元拉起它";
-  const pullers = state.graph.units.filter(
-    (other) => other.autostart !== "manual" && other.links.some((l) => l.unit === unit.file && pulls(l)),
-  );
-  return `是，被 ${pullers.map((other) => stem(other.file)).join("、")} 拉起`;
+  if (unit.autostart === "enabled") return `安装目标为 ${unit.install.join(" ")}`;
+  if (unit.autostart === "manual") return "未发现安装目标或拉起路径";
+  const pullers = (state.dependents.get(unit.file) ?? [])
+    .filter(({other, link}) => other.autostart !== "manual" && pulls(link));
+  return "被 " + pullers.map(({other}) => stem(other.file)).join("、") + " 拉起";
 }
 
 function unitPanel(unit) {
@@ -569,28 +551,15 @@ function unitPanel(unit) {
     ["容器名", unit.container_name],
     ["Pod", unit.pod],
     ["网络", unit.networks.join("、")],
-    ["开机自启", autostartText(unit)],
-    ["启动批次", unit.batch == null ? "无法确定，受 After / Before 成环影响" : `第 ${unit.batch + 1} 批`],
+    ["引入方式", autostartText(unit)],
+    ["推算批次", unit.batch == null ? "无法确定，受 After / Before 成环影响" : `第 ${unit.batch + 1} 批`],
   ];
-  const tab = (id, label) =>
-    h(
-      "button",
-      {
-        type: "button",
-        role: "tab",
-        "aria-selected": String(state.tab === id),
-        onclick: () => {
-          state.tab = id;
-          renderPanel();
-        },
-      },
-      label,
-    );
   return [
     h(
       "header",
       { className: "panel-head" },
       h("div", null, h("h2", null, stem(unit.file)), h("code", null, `${unit.file} → ${unit.service}`)),
+      h("button", { type: "button", className: "primary", onclick: () => changeTab("file") }, "编辑文件"),
       h("button", { type: "button", className: "close", "aria-label": "关闭", onclick: () => select(null) }, "×"),
     ),
     unit.description !== stem(unit.file) && h("p", { className: "description" }, unit.description),
@@ -599,13 +568,12 @@ function unitPanel(unit) {
       { className: "meta" },
       meta.filter(([, value]) => value).flatMap(([label, value]) => [h("dt", null, label), h("dd", null, value)]),
     ),
-    h("div", { className: "tabs", role: "tablist" }, tab("deps", "依赖"), tab("file", "文件")),
-    ...(state.tab === "deps" ? dependenciesTab(unit) : fileTab(unit)),
+    ...dependenciesTab(unit),
   ];
 }
 
 function overviewPanel() {
-  const found = issues();
+  const found = state.issues;
   return [
     h("h2", null, "诊断"),
     found.length
@@ -620,13 +588,13 @@ function overviewPanel() {
             ),
           ),
         )
-      : h("p", { className: "ok" }, "未发现依赖问题。"),
+      : h("p", { className: "ok" }, "静态检查未发现问题。"),
     h("h2", null, "图例"),
     h(
       "ul",
       { className: "legend" },
       LEGEND.map(([kind, label]) => h("li", null, h("span", { className: `swatch ${kind}` }), label)),
-      h("li", null, h("span", { className: "node-tag" }, "手动"), "不随开机启动"),
+      h("li", null, h("span", { className: "node-tag" }, "未引入"), "未推导出自动引入路径"),
     ),
     h("h2", null, "指令速查"),
     h("dl", { className: "help" }, DIRECTIVES.flatMap((d) => [h("dt", null, `${d}=`), h("dd", null, HELP[d])])),
@@ -640,30 +608,53 @@ function overviewPanel() {
 
 function renderPanel() {
   const unit = unitOf(state.selected);
-  document.body.classList.toggle("has-selection", Boolean(unit));
+  document.body.classList.toggle("has-selection", !!state.selected);
+  document.body.classList.toggle("editing", editing());
+  $("workspace").hidden = !editing();
+  $("panel").hidden = editing();
+  if (editing()) {
+    $("filename").textContent = state.selected;
+    $("deps").disabled = !unit || draft() === state.selected;
+    return;
+  }
   $("panel").replaceChildren(
     ...(unit ? unitPanel(unit) : state.graph ? overviewPanel() : []).filter(Boolean),
   );
 }
 
-// ---------------------------------------------------------------- wiring
-
 $("search").addEventListener("input", (event) => {
   state.query = event.target.value;
   decorate();
 });
-$("refresh").addEventListener("click", refresh);
+$("close").onclick = () => select(null);
+$("deps").onclick = () => changeTab("deps");
+$("type").append(...Object.keys(TYPES).map((group) => h("option", null, "." + group.toLowerCase())));
+$("new").onclick = () => {
+  $("name").value = "";
+  $("name").setCustomValidity("");
+  $("create").showModal();
+};
+$("cancel").onclick = () => $("create").close();
+$("new-form").oninput = () => $("name").setCustomValidity("");
+$("new-form").onsubmit = (event) => {
+  event.preventDefault();
+  const name = $("name");
+  const suffix = $("type").value;
+  const file = name.value.endsWith(suffix) ? name.value : name.value + suffix;
+  if (!/^[a-zA-Z0-9@_:-][a-zA-Z0-9@_.:-]*$/.test(file) || unitOf(file) || file === draft()) {
+    name.setCustomValidity(unitOf(file) || file === draft() ? "已有同名文件" : "请使用字母、数字或 @ _ . : -，不能以点开头");
+    name.reportValidity();
+    return;
+  }
+  $("create").close();
+  select(file, true);
+};
 addEventListener("hashchange", () => select(hashFile()));
 addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && !event.target.closest?.("input, textarea, select")) select(null);
+  if (event.key === "Escape" && !$("create").open && !event.target.closest?.("input, textarea, select")) select(null);
 });
 addEventListener("beforeunload", (event) => {
-  if (dirty()) event.preventDefault();
+  if (dirty() || saving()) event.preventDefault();
 });
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) refresh();
-});
-
-syncEditor();
-await refresh();
+await readDirectory();
 select(hashFile());

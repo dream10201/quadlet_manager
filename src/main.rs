@@ -1,9 +1,3 @@
-//! Quadlet Manager: web UI for analysing and editing podman Quadlet `.container` dependencies.
-//!
-//! Environment:
-//! - `QM_QUADLET_DIR`: directory holding the `.container` files (default `/etc/containers/systemd`)
-//! - `QM_LISTEN`: listen address (default `127.0.0.1:8600`)
-
 mod quadlet;
 mod store;
 mod unitfile;

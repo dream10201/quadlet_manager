@@ -17,7 +17,7 @@ struct Line<'a> {
 }
 
 enum Kind<'a> {
-    Other,
+    Invalid,
     Section(&'a str),
     Entry(Entry<'a>),
 }
@@ -38,25 +38,36 @@ pub enum EditError {
 
 impl<'a> UnitFile<'a> {
     pub fn parse(text: &'a str) -> Self {
-        let mut lines = Vec::new();
+        let mut lines = Vec::with_capacity((text.len() / 24).min(64));
         let mut section = "";
-        let mut start = 0;
+        let mut start = if text.starts_with('\u{feff}') { 3 } else { 0 };
         while start < text.len() {
             let mut end = physical_end(text, start);
             let first = &text[start..end];
             let head = first.trim();
             let kind = if head.is_empty() || head.starts_with(['#', ';']) {
-                Kind::Other
-            } else if let Some(name) = head.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                start = end;
+                continue;
+            } else if let Some(name) = head.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                && !name.is_empty()
+                && !name.contains(['[', ']'])
+            {
                 section = name;
                 Kind::Section(name)
             } else if let Some((key, _)) = first.split_once('=')
                 && !key.trim().is_empty()
+                && !key.trim().contains(['[', ']'])
             {
+                let first_end = end;
                 let mut last = start;
                 while end < text.len() && text[last..end].trim_end().ends_with('\\') {
-                    last = end;
-                    end = physical_end(text, end);
+                    loop {
+                        last = end;
+                        end = physical_end(text, end);
+                        if end == text.len() || !comment(&text[last..end]) {
+                            break;
+                        }
+                    }
                 }
                 let after_eq = start + key.len() + 1;
                 let blanks = text[after_eq..end].len()
@@ -65,11 +76,16 @@ impl<'a> UnitFile<'a> {
                 Kind::Entry(Entry {
                     section,
                     key: key.trim(),
-                    value: join_continuations(&text[value_start..end]),
+                    value: if first_end == end {
+                        let value = text[value_start..end].trim();
+                        Cow::Borrowed(value.strip_suffix('\\').unwrap_or(value).trim_end())
+                    } else {
+                        Cow::Owned(join_continuations(&text[value_start..end]))
+                    },
                     value_start,
                 })
             } else {
-                Kind::Other
+                Kind::Invalid
             };
             lines.push(Line {
                 span: start..end,
@@ -86,8 +102,62 @@ impl<'a> UnitFile<'a> {
             .any(|line| matches!(line.kind, Kind::Section(s) if s == name))
     }
 
-    /// Values assigned to `key` in `section`, in file order.
-    pub fn values<'s>(&'s self, section: &'s str, key: &'s str) -> impl Iterator<Item = &'s str> {
+    pub fn validate(&self, group: &str) -> Result<(), String> {
+        if self.text.contains('\0') {
+            return Err("文件含 NUL 字符".into());
+        }
+        for line in &self.lines {
+            let problem = match &line.kind {
+                Kind::Invalid => "需要 [段名] 或 键=值",
+                Kind::Entry(entry) if entry.section.is_empty() => "配置项必须写在段内",
+                Kind::Entry(entry) if entry.key.contains(char::is_whitespace) => {
+                    "配置项名称不能包含空白"
+                }
+                _ => continue,
+            };
+            let number = self.text[..line.span.start]
+                .bytes()
+                .filter(|b| *b == b'\n')
+                .count()
+                + 1;
+            return Err(format!("第 {number} 行：{problem}"));
+        }
+        if !self.has_section(group) {
+            return Err(format!("缺少 [{group}] 段"));
+        }
+        let has = |key| {
+            self.values(group, key)
+                .next_back()
+                .is_some_and(|v| !v.is_empty())
+        };
+        match group {
+            "Container" if has("Image") && has("Rootfs") => {
+                Err("Image 与 Rootfs 不能同时设置".into())
+            }
+            "Container" if !has("Image") && !has("Rootfs") => Err("请设置 Image 或 Rootfs".into()),
+            "Image" if !has("Image") => Err("缺少 Image".into()),
+            "Artifact" if !has("Artifact") => Err("缺少 Artifact".into()),
+            "Kube" if !has("Yaml") => Err("缺少 Yaml".into()),
+            "Build" if !has("ImageTag") => Err("缺少 ImageTag".into()),
+            "Build"
+                if !has("File")
+                    && !has("SetWorkingDirectory")
+                    && self
+                        .values("Service", "WorkingDirectory")
+                        .next_back()
+                        .is_none_or(str::is_empty) =>
+            {
+                Err("缺少构建目录或 File".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn values<'s>(
+        &'s self,
+        section: &'s str,
+        key: &'s str,
+    ) -> impl DoubleEndedIterator<Item = &'s str> {
         self.entries(section, key).map(|(_, entry)| &*entry.value)
     }
 
@@ -95,7 +165,7 @@ impl<'a> UnitFile<'a> {
         &'s self,
         section: &'s str,
         key: &'s str,
-    ) -> impl Iterator<Item = (&'s Line<'a>, &'s Entry<'a>)> {
+    ) -> impl DoubleEndedIterator<Item = (&'s Line<'a>, &'s Entry<'a>)> {
         self.lines.iter().filter_map(move |line| match &line.kind {
             Kind::Entry(entry) if entry.section == section && entry.key == key => {
                 Some((line, entry))
@@ -137,9 +207,20 @@ pub fn add_dependency(text: &str, directive: &str, target: &str) -> Result<Strin
     let mut out = text.to_owned();
     let eol = file.eol();
     if let Some((line, entry)) = existing {
-        let mut words: Vec<&str> = entry.value.split_whitespace().collect();
-        words.push(target);
-        out.replace_range(line.span.clone(), &file.rewritten(line, entry, &words));
+        let last = text[line.span.clone()]
+            .lines()
+            .next_back()
+            .unwrap_or_default();
+        if comment(last) || last.trim().is_empty() || last.trim_end().ends_with('\\') {
+            out.insert_str(entry.value_start, &format!("{target} "));
+            return Ok(out);
+        }
+        let at = text[..line.span.end]
+            .trim_end()
+            .len()
+            .max(entry.value_start);
+        let space = if entry.value.is_empty() { "" } else { " " };
+        out.insert_str(at, &format!("{space}{target}"));
     } else if let Some(header) = file
         .lines
         .iter()
@@ -182,19 +263,24 @@ pub fn remove_dependency(text: &str, directive: &str, target: &str) -> Result<St
     let file = UnitFile::parse(text);
     let mut out = text.to_owned();
     let mut found = false;
-    let entries: Vec<_> = file.entries(UNIT, directive).collect();
-    for (line, entry) in entries.into_iter().rev() {
-        let words: Vec<&str> = entry.value.split_whitespace().collect();
-        if !words.contains(&target) {
+    for (line, entry) in file.entries(UNIT, directive).rev() {
+        if !entry.value.split_whitespace().any(|word| word == target) {
             continue;
         }
         found = true;
-        let kept: Vec<&str> = words.into_iter().filter(|word| *word != target).collect();
-        let replacement = if kept.is_empty() {
-            String::new()
-        } else {
-            file.rewritten(line, entry, &kept)
-        };
+        let kept: Vec<&str> = entry
+            .value
+            .split_whitespace()
+            .filter(|word| *word != target)
+            .collect();
+        let mut replacement: String = text[line.span.clone()]
+            .split_inclusive('\n')
+            .skip(1)
+            .filter(|s| comment(s))
+            .collect();
+        if !kept.is_empty() {
+            replacement.push_str(&file.rewritten(line, entry, &kept));
+        }
         out.replace_range(line.span.clone(), &replacement);
     }
     if found {
@@ -220,23 +306,26 @@ fn terminator(line: &str) -> &'static str {
     }
 }
 
-fn join_continuations(raw: &str) -> Cow<'_, str> {
-    let mut pieces = raw.split_inclusive('\n').map(|piece| {
+fn comment(line: &str) -> bool {
+    line.trim_start().starts_with(['#', ';'])
+}
+
+fn join_continuations(raw: &str) -> String {
+    let mut joined = String::with_capacity(raw.len());
+    for (i, piece) in raw.lines().enumerate() {
+        if i > 0 && comment(piece) {
+            continue;
+        }
         let piece = piece.trim_end();
-        piece.strip_suffix('\\').unwrap_or(piece)
-    });
-    let first = pieces.next().unwrap_or_default();
-    match pieces.next() {
-        None => Cow::Borrowed(first.trim()),
-        Some(second) => {
-            let mut joined = format!("{first} {second}");
-            for piece in pieces {
+        let value = piece.strip_suffix('\\').unwrap_or(piece).trim();
+        if !value.is_empty() {
+            if !joined.is_empty() {
                 joined.push(' ');
-                joined.push_str(piece);
             }
-            Cow::Owned(joined.trim().to_owned())
+            joined.push_str(value);
         }
     }
+    joined
 }
 
 #[cfg(test)]
@@ -435,6 +524,21 @@ WantedBy=default.target
         assert_eq!(
             remove_dependency(&added, "PartOf", "db.service").unwrap(),
             SAMPLE
+        );
+    }
+
+    #[test]
+    fn dependency_edits_keep_comments_inside_continuations() {
+        let text = "[Unit]\r\nAfter=one.service \\\r\n# note\r\n ; other\r\n  two.service\r\n";
+        let added = add_dependency(text, "After", "three.service").unwrap();
+        assert_eq!(
+            added,
+            text.replace("two.service", "two.service three.service")
+        );
+        let removed = remove_dependency(&added, "After", "two.service").unwrap();
+        assert_eq!(
+            removed,
+            "[Unit]\r\n# note\r\n ; other\r\nAfter=one.service three.service\r\n"
         );
     }
 }

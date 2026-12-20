@@ -13,7 +13,6 @@ const STRENGTH = [
 ];
 
 const stem = (file) => file.replace(/\.container$/, "");
-const mean = (values) => values.reduce((sum, value) => sum + value, 0) / values.length;
 
 export function strength(directives) {
   return STRENGTH.find(([, members]) => members.some((d) => directives.includes(d)))[0];
@@ -25,7 +24,7 @@ export function mergeEdges(units) {
   for (const unit of units) {
     for (const link of unit.links) {
       if (!link.unit) continue;
-      const [a, b] = [unit.file, link.unit].sort();
+      const [a, b] = unit.file < link.unit ? [unit.file, link.unit] : [link.unit, unit.file];
       const key = `${a}\n${b}`;
       if (!edges.has(key)) {
         edges.set(key, { a, b, directives: [], ordered: false, heads: new Set(), labels: [] });
@@ -47,7 +46,8 @@ function spread(wanted, offsets) {
   wanted.forEach((want, i) => {
     blocks.push({ sum: want - offsets[i], count: 1 });
     while (blocks.length > 1) {
-      const [previous, last] = blocks.slice(-2);
+      const previous = blocks.at(-2);
+      const last = blocks.at(-1);
       if (previous.sum / previous.count <= last.sum / last.count) break;
       previous.sum += last.sum;
       previous.count += last.count;
@@ -78,10 +78,11 @@ export function arrange(units) {
     height.set(id, size);
     neighbours.set(id, []);
   };
-  for (const unit of placed) add(unit.file, batches.indexOf(unit.batch), NODE.height);
+  const indices = new Map(batches.map((batch, i) => [batch, i]));
+  for (const unit of placed) add(unit.file, indices.get(unit.batch), NODE.height);
 
   const chains = edges.map((edge, i) => {
-    const [from, to] = [edge.a, edge.b].sort((p, q) => columnOf.get(p) - columnOf.get(q));
+    const [from, to] = columnOf.get(edge.a) <= columnOf.get(edge.b) ? [edge.a, edge.b] : [edge.b, edge.a];
     const chain = [from];
     for (let column = columnOf.get(from) + 1; column < columnOf.get(to); column++) {
       chain.push(`lane ${i} ${column}`);
@@ -106,25 +107,41 @@ export function arrange(units) {
     });
   };
   const y = new Map();
-  const place = (ids, positions) => ids.forEach((id, i) => y.set(id, positions[i]));
-  columns.forEach((ids) => place(ids, pack(ids)));
-
-  const settle = (ids) => {
-    const wanted = new Map(
-      ids.map((id) => {
-        const others = neighbours.get(id);
-        return [id, others.length ? mean(others.map((other) => y.get(other))) : y.get(id)];
-      }),
-    );
-    ids.sort((p, q) => wanted.get(p) - wanted.get(q) || p.localeCompare(q));
-    place(ids, spread(ids.map((id) => wanted.get(id)), pack(ids)));
+  let moved;
+  const place = (id, position) => {
+    if (position !== y.get(id)) {
+      moved = true;
+      y.set(id, position);
+    }
   };
+  const wanted = (id) => {
+    const others = neighbours.get(id);
+    if (!others.length) return y.get(id);
+    let sum = 0;
+    for (const other of others) sum += y.get(other);
+    return sum / others.length;
+  };
+  const settle = (ids) => {
+    if (ids.length === 1) return place(ids[0], wanted(ids[0]));
+    const targets = new Map(ids.map((id) => [id, wanted(id)]));
+    ids.sort((p, q) => targets.get(p) - targets.get(q) || p.localeCompare(q));
+    spread(ids.map((id) => targets.get(id)), pack(ids)).forEach((at, i) => place(ids[i], at));
+  };
+  for (const ids of columns) pack(ids).forEach((at, i) => y.set(ids[i], at));
   for (let round = 0; round < 8; round++) {
+    moved = false;
     columns.forEach(settle);
-    columns.toReversed().forEach(settle);
+    if (!moved) break;
+    for (let i = columns.length - 1; i >= 0; i--) settle(columns[i]);
   }
 
-  const top = Math.min(...[...y].map(([id, at]) => at - height.get(id) / 2));
+  let top = Infinity;
+  let bottom = -Infinity;
+  for (const [id, at] of y) {
+    const half = height.get(id) / 2;
+    top = Math.min(top, at - half);
+    bottom = Math.max(bottom, at + half);
+  }
   const left = (id) => columnOf.get(id) * (NODE.width + GAP.column);
   const centre = (id) => y.get(id) - top;
 
@@ -160,7 +177,7 @@ export function arrange(units) {
       path: route(chains[i]),
     })),
     standalone: units.filter((unit) => !linked.has(unit.file)),
-    width: batches.length * (NODE.width + GAP.column) - 32,
-    height: Math.max(0, ...[...y.keys()].map((id) => centre(id) + height.get(id) / 2)),
+    width: Math.max(0, batches.length * (NODE.width + GAP.column) - 32),
+    height: Math.max(0, bottom - top),
   };
 }
